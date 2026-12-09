@@ -1,0 +1,63 @@
+# libedgeapp
+
+The shared Screenly Edge App runtime: serve an app to a webview, generate
+`screenly.js`, and run the ready/abort handshake. One implementation for every
+host:
+
+| Host | Today | With libedgeapp |
+|---|---|---|
+| Screenly CLI (`edge-app run`) | `warp` server + its own `screenly.js` generator | `EdgeServer` in emulator mode |
+| Octo-Avenger viewer | Qt `EdgeServer` + `ScreenlyJSGenerator` (C++) | static lib through a cxx bridge, behind the same QML API |
+| Anthias | nothing on `master` (an earlier attempt shelled out to the CLI) | `anthias_native` PyO3 binding |
+
+## Layers
+
+```
+files        path containment (AppRoot), .ignore rules, file-tree vs directory sources
+metadata     screenly.metadata, X-Screenly-* headers, mock-data.yml
+screenly_js  the one screenly.js generator
+registry     sans-IO serve/stop/ready/abort state machine (port of Octo's EdgeServer)
+server       loopback HTTP front end (feature "server", axum/tokio)
+```
+
+`registry` has no I/O at all, so a host that keeps its own HTTP stack can
+drive it directly, and every ready/abort/refcount rule is unit-tested without
+sockets.
+
+## HTTP contract
+
+Unchanged from Octo, so existing apps and QML keep working:
+
+- `GET /edge/<id>/<path>`: app files. `screenly.js?version=1` is virtual.
+- `POST /edge/ready/<id>`: `screenly.signalReadyForRendering()`.
+- `POST /edge/abort/<abort_id>`: `screenly.signalAbort()`.
+
+## Example
+
+```rust
+use libedgeapp::{AppSource, EdgeServer, Event, Metadata, ServeRequest, ServerConfig};
+
+let (server, mut events) = EdgeServer::start(ServerConfig::default(), metadata).await?;
+let served = server.serve(ServeRequest {
+    name: asset_id.into(),
+    entrypoint: "index.html".into(),
+    ready_signal: manifest_ready_signal,
+    source: AppSource::file_tree("/var/lib/screenly/apps", file_tree),
+    settings,
+    secrets,
+});
+webview.load(server.entry_url(&served, "index.html"));
+if !served.ready_to_render {
+    // wait for Event::ReadyForRender { name } on `events`
+}
+```
+
+See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.
+
+## Development
+
+```
+cargo test                          # core + HTTP integration tests
+cargo test --no-default-features    # sans-IO core only
+cargo clippy --all-targets -- -D warnings
+```
