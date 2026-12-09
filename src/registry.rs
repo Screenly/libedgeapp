@@ -115,6 +115,9 @@ pub struct ScreenlyJsContext {
     pub settings: BTreeMap<String, String>,
     pub ready_id: String,
     pub abort_id: String,
+    /// Identifies the serve this snapshot was taken from; see
+    /// [`Registry::rearm`].
+    pub serve_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +140,13 @@ struct Entry {
     host_excluded: BTreeSet<String>,
     /// Host auth flows: headers (e.g. an OAuth bearer token), one per name.
     host_headers: Vec<(String, String)>,
+    /// Whether this serve waits for the ready signal (manifest or legacy
+    /// setting); what [`Registry::rearm`] restores.
+    waits_for_ready: bool,
+    /// Bumped on every serve. Unlike the ready/abort ids it does not change
+    /// on [`Registry::rearm`], so it tells "another load of this serve" apart
+    /// from "this serve was replaced".
+    serve_seq: u64,
     ready_to_render: bool,
     abort_requested: bool,
 }
@@ -144,6 +154,8 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct Registry {
     apps: HashMap<String, Entry>,
+    /// Source of `Entry::serve_seq`; never reused.
+    next_serve_seq: u64,
 }
 
 impl Registry {
@@ -187,6 +199,8 @@ impl Registry {
                     host_generated: BTreeMap::new(),
                     host_excluded: BTreeSet::new(),
                     host_headers: Vec::new(),
+                    waits_for_ready: !ready_to_render,
+                    serve_seq: 0,
                     ready_to_render,
                     abort_requested: false,
                 },
@@ -205,6 +219,9 @@ impl Registry {
         entry.auth_headers = headers;
         entry.auth_excluded = excluded;
         entry.ready_to_render = ready_to_render;
+        entry.waits_for_ready = !ready_to_render;
+        self.next_serve_seq += 1;
+        entry.serve_seq = self.next_serve_seq;
         entry.abort_requested = false;
         entry.ready_id = ready_id;
         entry.abort_id = abort_id;
@@ -274,6 +291,7 @@ impl Registry {
                 settings: self.js_settings(name),
                 ready_id: entry.ready_id.clone(),
                 abort_id: entry.abort_id.clone(),
+                serve_seq: entry.serve_seq,
             });
         }
         match self.apps[name].source.lookup(path) {
@@ -310,6 +328,32 @@ impl Registry {
         }
         entry.abort_requested = true;
         Signal::Accepted(Event::Aborted { name: name.clone() })
+    }
+
+    /// Starts a new page load of `name`'s serve `serve_seq` (from
+    /// [`ScreenlyJsContext`]): mints fresh ready/abort ids and lets them fire
+    /// once more. For dev emulators, where reloading the page is a new run of
+    /// the app; players serve again instead.
+    ///
+    /// Returns the new `(ready_id, abort_id)` for the page being loaded. The
+    /// most recent load is the live one: signals carrying an earlier load's
+    /// ids (a stale tab, a late request) no longer match and are ignored
+    /// rather than counted for the new load. Concurrent loads of the same
+    /// serve each succeed; the last one to get here wins. Returns `None`, and
+    /// changes nothing, only when that serve is gone (stopped, or replaced by
+    /// a later serve). The file id (`id`) does not change.
+    pub fn rearm(&mut self, name: &str, serve_seq: u64) -> Option<(String, String)> {
+        if self.apps.get(name)?.serve_seq != serve_seq {
+            return None;
+        }
+        let new_ready = self.generate_id(&[]);
+        let new_abort = self.generate_id(&[&new_ready]);
+        let e = self.apps.get_mut(name).expect("checked above");
+        e.ready_id = new_ready.clone();
+        e.abort_id = new_abort.clone();
+        e.ready_to_render = !e.waits_for_ready;
+        e.abort_requested = false;
+        Some((new_ready, new_abort))
     }
 
     /// Settings as the page sees them: settings, overridden by secrets, plus
@@ -615,6 +659,86 @@ mod tests {
         r.serve(req(&f, "app", "index.html", &[(BEARER_TOKEN, "t")]));
         assert!(r.http_headers("app").is_empty());
         assert_eq!(r.js_settings("app")[BEARER_TOKEN], "t");
+    }
+
+    fn seq(r: &Registry, s: &Served) -> u64 {
+        match r.lookup(&s.id, "screenly.js") {
+            Lookup::ScreenlyJs(ctx) => ctx.serve_seq,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rearm_starts_a_new_load_with_fresh_ids() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let s = r.serve(rq);
+        assert!(matches!(r.signal_ready(&s.ready_id), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&s.abort_id), Signal::Accepted(_)));
+
+        let (ready, abort) = r.rearm("app", seq(&r, &s)).unwrap();
+        assert_ne!(ready, s.ready_id);
+        assert_ne!(abort, s.abort_id);
+        assert_eq!(r.app_id("app"), Some(s.id.as_str()), "file id is stable");
+        // The new load can signal once more...
+        assert!(matches!(r.signal_ready(&ready), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&abort), Signal::Accepted(_)));
+        assert_eq!(r.signal_abort(&abort), Signal::Duplicate);
+
+        // ...and an app that never waits for ready stays ready after a rearm.
+        let s2 = r.serve(req(&f, "other", "index.html", &[]));
+        let (ready2, _) = r.rearm("other", seq(&r, &s2)).unwrap();
+        assert_eq!(r.signal_ready(&ready2), Signal::Duplicate);
+    }
+
+    #[test]
+    fn signals_from_an_earlier_load_are_ignored_after_rearm() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let first_load = r.serve(rq);
+        let (ready, abort) = r.rearm("app", seq(&r, &first_load)).unwrap();
+        // The page from before the reload sends a late signal.
+        assert_eq!(r.signal_ready(&first_load.ready_id), Signal::NotFound);
+        assert_eq!(r.signal_abort(&first_load.abort_id), Signal::NotFound);
+        // The current load is unaffected and still armed.
+        assert!(matches!(r.signal_ready(&ready), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&abort), Signal::Accepted(_)));
+    }
+
+    #[test]
+    fn rearm_for_a_replaced_serve_does_nothing() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let old = r.serve(rq.clone());
+        let old_seq = seq(&r, &old);
+        r.stop("app");
+        let new = r.serve(rq);
+        assert!(matches!(r.signal_abort(&new.abort_id), Signal::Accepted(_)));
+        // A request looked up for the old serve finishes late.
+        assert_eq!(r.rearm("app", old_seq), None);
+        assert_eq!(r.signal_abort(&new.abort_id), Signal::Duplicate);
+        assert_eq!(r.ready_id("app"), Some(new.ready_id.as_str()));
+    }
+
+    #[test]
+    fn concurrent_loads_of_the_same_serve_both_get_ids() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let s = r.serve(req(&f, "app", "index.html", &[]));
+        // Two loads take their snapshot before either re-arms.
+        let (a, b) = (seq(&r, &s), seq(&r, &s));
+        let first = r.rearm("app", a).expect("first load gets ids");
+        let second = r.rearm("app", b).expect("second load gets ids too");
+        assert_ne!(first, second);
+        // The most recent load is the live one.
+        assert_eq!(r.signal_abort(&first.1), Signal::NotFound);
+        assert!(matches!(r.signal_abort(&second.1), Signal::Accepted(_)));
     }
 
     #[test]
