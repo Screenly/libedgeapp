@@ -412,8 +412,23 @@ async fn concurrent_shutdowns_on_clones_all_wait_for_the_server_to_stop() {
     assert!(reqwest::get(&url).await.is_err());
 }
 
+/// The URL `screenly.js` posts to for `signal` ("ready" or "abort").
+fn signal_url(js: &str, signal: &str) -> String {
+    let marker = format!("/edge/{signal}/");
+    let at = js.find(&marker).expect("signal URL in screenly.js");
+    let start = js[..at].rfind('"').unwrap() + 1;
+    let end = at + js[at..].find('"').unwrap();
+    js[start..end].to_owned()
+}
+
+async fn load_screenly_js(client: &reqwest::Client, url: &str) -> String {
+    let resp = client.get(url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap()
+}
+
 #[tokio::test]
-async fn abort_reaches_the_host_and_rearm_on_load_reports_it_again() {
+async fn abort_reaches_the_host_and_rearm_on_load_reports_it_once_per_load() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("blob"), "x").unwrap();
     let config = ServerConfig {
@@ -425,24 +440,11 @@ async fn abort_reaches_the_host_and_rearm_on_load_reports_it_again() {
         .unwrap();
     let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
     let js_url = format!("{}screenly.js?version=1", server.base_url(&served.id));
-    let abort = format!(
-        "http://127.0.0.1:{}/edge/abort/{}",
-        server.port(),
-        served.abort_id
-    );
     let client = reqwest::Client::new();
 
     for _load in 0..2 {
         // A page load fetches screenly.js, then the app calls signalAbort().
-        let js = client
-            .get(&js_url)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        assert!(js.contains(&format!("/edge/abort/{}", served.abort_id)));
+        let abort = signal_url(&load_screenly_js(&client, &js_url).await, "abort");
         assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
         assert_eq!(
             events.recv().await,
@@ -455,7 +457,52 @@ async fn abort_reaches_the_host_and_rearm_on_load_reports_it_again() {
 }
 
 #[tokio::test]
-async fn rejected_screenly_js_requests_do_not_rearm_signals() {
+async fn signals_from_a_page_loaded_before_a_reload_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let config = ServerConfig {
+        rearm_on_load: true,
+        ..Default::default()
+    };
+    let (server, mut events) = EdgeServer::start(config, Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let js_url = format!("{}screenly.js?version=1", server.base_url(&served.id));
+    let client = reqwest::Client::new();
+
+    let old_page = load_screenly_js(&client, &js_url).await;
+    let new_page = load_screenly_js(&client, &js_url).await;
+    assert_ne!(
+        signal_url(&old_page, "abort"),
+        signal_url(&new_page, "abort")
+    );
+
+    // The stale page (an old tab, or a late request) signals after the reload.
+    for signal in ["ready", "abort"] {
+        let resp = client
+            .post(signal_url(&old_page, signal))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+    assert!(
+        events.try_recv().is_err(),
+        "stale signals must not reach the host"
+    );
+
+    // The current page still can.
+    let abort = signal_url(&new_page, "abort");
+    assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
+    assert_eq!(
+        events.recv().await,
+        Some(Event::Aborted { name: "app".into() })
+    );
+}
+
+#[tokio::test]
+async fn rejected_screenly_js_requests_do_not_start_a_new_load() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -476,26 +523,18 @@ async fn rejected_screenly_js_requests_do_not_rearm_signals() {
         .unwrap();
     let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
     let base = server.base_url(&served.id);
-    let abort = format!(
-        "http://127.0.0.1:{}/edge/abort/{}",
-        server.port(),
-        served.abort_id
-    );
     let client = reqwest::Client::new();
 
-    let ok = client
-        .get(format!("{base}screenly.js?version=1"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok.status(), 200);
+    let page = load_screenly_js(&client, &format!("{base}screenly.js?version=1")).await;
+    let abort = signal_url(&page, "abort");
     client.post(&abort).send().await.unwrap();
     assert_eq!(
         events.recv().await,
         Some(Event::Aborted { name: "app".into() })
     );
 
-    // Neither a bad version nor a 404 from missing mock data is a page load.
+    // Neither a bad version nor a 404 from missing mock data is a page load:
+    // the loaded page's ids stay valid and its abort stays consumed.
     let bad = client
         .get(format!("{base}screenly.js?version=2"))
         .send()
@@ -510,7 +549,7 @@ async fn rejected_screenly_js_requests_do_not_rearm_signals() {
         .unwrap();
     assert_eq!(missing.status(), 404);
 
-    client.post(&abort).send().await.unwrap();
+    assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
     assert!(
         events.try_recv().is_err(),
         "duplicate abort must not be reported"

@@ -50,9 +50,11 @@ An app tells the player about itself through two calls in `screenly.js`:
   should skip the app. Abort works whether or not the app uses the ready
   signal, and can arrive after ready.
 
-Each fires at most once per serve. Players serve the app again for its next
-slot; the CLI emulator sets `rearm_on_load` so every browser reload can
-signal again.
+On a player each signal fires at most once per serve; the app is served
+again for its next slot. Dev emulators (the CLI) set `rearm_on_load`
+instead: there, each load of `screenly.js` is a new page load with its own
+ready/abort ids, so each signal fires at most once per page load, and
+signals from an earlier load of the page are ignored.
 
 `screenly.metadata` always carries `coordinates`, `hardware`, `hostname`,
 `location`, `screen_name`, `screenly_version` and `tags` (`null`/`[]` when

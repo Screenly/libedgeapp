@@ -317,22 +317,31 @@ impl Registry {
         Signal::Accepted(Event::Aborted { name: name.clone() })
     }
 
-    /// Lets the serve identified by `ready_id` signal ready and abort again,
-    /// keeping its ids. For dev emulators, where reloading the page is a new
-    /// run of the app; players serve again instead.
+    /// Starts a new page load of the serve identified by `ready_id`: mints
+    /// fresh ready/abort ids and lets them fire once more. For dev emulators,
+    /// where reloading the page is a new run of the app; players serve again
+    /// instead.
     ///
-    /// Keyed on the per-serve id rather than the app name so a request that
-    /// was looked up for an earlier serve cannot re-arm the serve that
-    /// replaced it. Returns whether a serve was re-armed.
-    pub fn rearm(&mut self, ready_id: &str) -> bool {
-        match self.apps.values_mut().find(|e| e.ready_id == ready_id) {
-            Some(e) => {
-                e.ready_to_render = !e.waits_for_ready;
-                e.abort_requested = false;
-                true
-            }
-            None => false,
-        }
+    /// Returns the new `(ready_id, abort_id)` for the page being loaded, or
+    /// `None` when that serve is gone (stopped, or replaced by a later
+    /// serve), in which case nothing changes. Because the ids rotate, signals
+    /// from an earlier load of the page (a stale tab, a late request) no
+    /// longer match anything and are ignored, instead of being counted for
+    /// the new load. The file id (`id`) does not change.
+    pub fn rearm(&mut self, ready_id: &str) -> Option<(String, String)> {
+        let name = self
+            .apps
+            .iter()
+            .find(|(_, e)| e.ready_id == ready_id)
+            .map(|(n, _)| n.clone())?;
+        let new_ready = self.generate_id(&[]);
+        let new_abort = self.generate_id(&[&new_ready]);
+        let e = self.apps.get_mut(&name).expect("found above");
+        e.ready_id = new_ready.clone();
+        e.abort_id = new_abort.clone();
+        e.ready_to_render = !e.waits_for_ready;
+        e.abort_requested = false;
+        Some((new_ready, new_abort))
     }
 
     /// Settings as the page sees them: settings, overridden by secrets, plus
@@ -641,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn rearm_lets_the_same_serve_signal_again() {
+    fn rearm_starts_a_new_load_with_fresh_ids() {
         let f = fixture();
         let mut r = Registry::new();
         let mut rq = req(&f, "app", "index.html", &[]);
@@ -649,16 +658,36 @@ mod tests {
         let s = r.serve(rq);
         assert!(matches!(r.signal_ready(&s.ready_id), Signal::Accepted(_)));
         assert!(matches!(r.signal_abort(&s.abort_id), Signal::Accepted(_)));
-        assert_eq!(r.signal_ready(&s.ready_id), Signal::Duplicate);
-        assert_eq!(r.signal_abort(&s.abort_id), Signal::Duplicate);
-        assert!(r.rearm(&s.ready_id));
-        assert!(matches!(r.signal_ready(&s.ready_id), Signal::Accepted(_)));
-        assert!(matches!(r.signal_abort(&s.abort_id), Signal::Accepted(_)));
 
-        // An app that never waits for ready stays ready after a rearm.
+        let (ready, abort) = r.rearm(&s.ready_id).unwrap();
+        assert_ne!(ready, s.ready_id);
+        assert_ne!(abort, s.abort_id);
+        assert_eq!(r.app_id("app"), Some(s.id.as_str()), "file id is stable");
+        // The new load can signal once more...
+        assert!(matches!(r.signal_ready(&ready), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&abort), Signal::Accepted(_)));
+        assert_eq!(r.signal_abort(&abort), Signal::Duplicate);
+
+        // ...and an app that never waits for ready stays ready after a rearm.
         let s2 = r.serve(req(&f, "other", "index.html", &[]));
-        assert!(r.rearm(&s2.ready_id));
-        assert_eq!(r.signal_ready(&s2.ready_id), Signal::Duplicate);
+        let (ready2, _) = r.rearm(&s2.ready_id).unwrap();
+        assert_eq!(r.signal_ready(&ready2), Signal::Duplicate);
+    }
+
+    #[test]
+    fn signals_from_an_earlier_load_are_ignored_after_rearm() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let first_load = r.serve(rq);
+        let (ready, abort) = r.rearm(&first_load.ready_id).unwrap();
+        // The page from before the reload sends a late signal.
+        assert_eq!(r.signal_ready(&first_load.ready_id), Signal::NotFound);
+        assert_eq!(r.signal_abort(&first_load.abort_id), Signal::NotFound);
+        // The current load is unaffected and still armed.
+        assert!(matches!(r.signal_ready(&ready), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&abort), Signal::Accepted(_)));
     }
 
     #[test]
@@ -672,8 +701,9 @@ mod tests {
         let new = r.serve(rq);
         assert!(matches!(r.signal_abort(&new.abort_id), Signal::Accepted(_)));
         // A request looked up for the old serve finishes late.
-        assert!(!r.rearm(&old.ready_id));
+        assert_eq!(r.rearm(&old.ready_id), None);
         assert_eq!(r.signal_abort(&new.abort_id), Signal::Duplicate);
+        assert_eq!(r.ready_id("app"), Some(new.ready_id.as_str()));
     }
 
     #[test]

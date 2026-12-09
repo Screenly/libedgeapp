@@ -279,17 +279,28 @@ async fn serve_path(
                 return StatusCode::NOT_FOUND.into_response();
             }
             let body = tokio::task::spawn_blocking(move || {
-                let ready_id = ctx.ready_id.clone();
-                let body = render_screenly_js(&shared, ctx)?;
-                // Re-arm only once the page is actually getting a script: a
-                // rejected request (bad version, missing mock data) is not a
-                // new page load, and must not let the loaded page's duplicate
-                // signals through again. Keyed on the serve this request was
-                // looked up for, so a late request cannot re-arm a newer one.
-                if shared.config.rearm_on_load {
-                    shared.registry.lock().rearm(&ready_id);
-                }
-                Some(body)
+                // Missing mock data is a 404, not a page load: resolve it
+                // before touching any signal state.
+                let mock = match &shared.config.mock_data {
+                    Some(provider) => Some(provider(&ctx.name)?),
+                    None => None,
+                };
+                // In emulator mode each served script is a new page load with
+                // its own ready/abort ids, so signals from an earlier load
+                // cannot be counted for this one. `rearm` is keyed on the
+                // serve this request was looked up for, and returns `None`
+                // (404) if that serve has since been stopped or replaced.
+                let ctx = if shared.config.rearm_on_load {
+                    let (ready_id, abort_id) = shared.registry.lock().rearm(&ctx.ready_id)?;
+                    ScreenlyJsContext {
+                        ready_id,
+                        abort_id,
+                        ..ctx
+                    }
+                } else {
+                    ctx
+                };
+                Some(render_screenly_js(&shared, ctx, mock))
             })
             .await;
             let Ok(Some(body)) = body else {
@@ -332,7 +343,7 @@ async fn serve_path(
     }
 }
 
-fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext) -> Option<String> {
+fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext, mock: Option<MockData>) -> String {
     let base = format!("http://{}", shared.addr);
     let signals = shared.config.signal_endpoints;
     let endpoints = ScreenlyJsEndpoints {
@@ -340,16 +351,15 @@ fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext) -> Option<String>
         ready_url: signals.then(|| format!("{base}/edge/ready/{}", ctx.ready_id)),
         abort_url: signals.then(|| format!("{base}/edge/abort/{}", ctx.abort_id)),
     };
-    let (metadata, settings) = match &shared.config.mock_data {
-        Some(provider) => {
-            let mock = provider(&ctx.name)?;
+    let (metadata, settings) = match mock {
+        Some(mock) => {
             let mut settings = mock.settings;
             settings.extend(ctx.settings);
             (mock.metadata.to_json(), settings)
         }
         None => (shared.metadata.read().to_json(), ctx.settings),
     };
-    Some(screenly_js::render(&metadata, &settings, &endpoints))
+    screenly_js::render(&metadata, &settings, &endpoints)
 }
 
 async fn ready(State(shared): State<Arc<Shared>>, Path(ready_id): Path<String>) -> StatusCode {
