@@ -12,23 +12,28 @@ use crate::Error;
 pub const MOCK_DATA_FILENAME: &str = "mock-data.yml";
 
 /// `screenly.metadata`. The well-known fields are typed; anything else the
-/// player knows (e.g. `screenly_version`) rides along in `extra` so the lib
-/// never has to be released just to pass a new field through.
+/// player knows rides along in `extra` so the lib never has to be released
+/// just to pass a new field through.
+///
+/// Known fields are always serialised, even when empty: apps index into
+/// them (`screenly.metadata.tags.join(",")`, `coordinates[0]`), and a
+/// missing key turns into a TypeError on the device. Unknown values are
+/// `null`, empty lists are `[]`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub coordinates: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub hardware: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub hostname: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub location: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub screen_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub screenly_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -86,11 +91,11 @@ pub struct MockData {
 
 impl MockData {
     pub fn from_yaml(content: &str) -> Result<Self, Error> {
-        Ok(serde_yaml::from_str(content)?)
+        Ok(serde_norway::from_str(content)?)
     }
 
     pub fn to_yaml(&self) -> Result<String, Error> {
-        Ok(serde_yaml::to_string(self)?)
+        Ok(serde_norway::to_string(self)?)
     }
 }
 
@@ -121,6 +126,27 @@ settings:
         // The CLI required all six; Anthias tripped over that. The lib does not.
         let data = MockData::from_yaml("metadata:\n  hostname: h\n").unwrap();
         assert_eq!(data.metadata.hostname.as_deref(), Some("h"));
+    }
+
+    #[test]
+    fn empty_known_fields_are_still_serialised() {
+        let m: Metadata =
+            serde_json::from_str(r#"{"hostname":"h","tags":[],"coordinates":[]}"#).unwrap();
+        let json = m.to_json();
+        assert_eq!(json["tags"], serde_json::json!([]));
+        assert_eq!(json["coordinates"], serde_json::json!([]));
+        assert!(json["location"].is_null());
+        for key in [
+            "coordinates",
+            "hardware",
+            "hostname",
+            "location",
+            "screen_name",
+            "screenly_version",
+            "tags",
+        ] {
+            assert!(json.get(key).is_some(), "{key} missing");
+        }
     }
 
     #[test]

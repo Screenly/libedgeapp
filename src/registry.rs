@@ -10,9 +10,14 @@
 //! * Serving the same app name twice shares one entry and a reference count.
 //!   The page on screen and the page preloading behind it are the same app.
 //! * `id` addresses the app's files and stays stable while the app is served.
-//!   `abort_id` is minted per serve, so the outgoing page cannot abort the
-//!   build that replaced it.
+//!   `ready_id` and `abort_id` are minted per serve, so the outgoing page can
+//!   neither mark the replacement ready nor abort it. (Octo keyed ready on
+//!   `id`, so a repeat ready from the page on screen let the preloading page
+//!   through before it had rendered.)
 //! * Ready and abort each fire at most once per serve.
+//! * Host-side auth state (headers, generated and hidden settings set through
+//!   the `set_*`/`exclude_*` hooks) survives re-serves; state derived from
+//!   settings is recomputed on every serve.
 //! * Stopping the last reference forgets the app; serving it again rotates
 //!   the id.
 
@@ -20,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use base64::Engine as _;
-use rand::Rng as _;
 
 use crate::files::{for_log, AppSource};
 
@@ -68,6 +72,7 @@ pub struct ServeRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
     pub id: String,
+    pub ready_id: String,
     pub abort_id: String,
     pub kind: EntrypointKind,
     /// `false` when the host must wait for [`Event::ReadyForRender`].
@@ -93,25 +98,45 @@ pub enum Signal {
 /// The answer to a GET under `/edge/<id>/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lookup {
-    ScreenlyJs { name: String },
-    File { path: PathBuf, content_type: String },
+    /// A consistent snapshot taken under one lock, so a concurrent `stop`
+    /// cannot leave `screenly.js` pointing at empty ids.
+    ScreenlyJs(ScreenlyJsContext),
+    File {
+        path: PathBuf,
+        content_type: String,
+    },
     NotFound,
+}
+
+/// What `screenly.js` needs to know about one app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenlyJsContext {
+    pub name: String,
+    pub settings: BTreeMap<String, String>,
+    pub ready_id: String,
+    pub abort_id: String,
 }
 
 #[derive(Clone, Debug)]
 struct Entry {
     id: String,
+    ready_id: String,
     abort_id: String,
     count: u32,
     kind: EntrypointKind,
     source: AppSource,
     settings: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
-    /// Added by host-side auth flows (e.g. a Power BI embed token).
-    generated: BTreeMap<String, String>,
-    /// Never exposed to the page (credentials turned into headers).
-    excluded: BTreeSet<String>,
-    headers: Vec<(String, String)>,
+    /// Basic/Bearer headers derived from settings; recomputed per serve.
+    auth_headers: Vec<(String, String)>,
+    /// Credential settings turned into headers; recomputed per serve.
+    auth_excluded: BTreeSet<String>,
+    /// Host auth flows: added settings (e.g. a Power BI embed token).
+    host_generated: BTreeMap<String, String>,
+    /// Host auth flows: settings never shown to the page.
+    host_excluded: BTreeSet<String>,
+    /// Host auth flows: headers (e.g. an OAuth bearer token), one per name.
+    host_headers: Vec<(String, String)>,
     ready_to_render: bool,
     abort_requested: bool,
 }
@@ -142,22 +167,32 @@ impl Registry {
             EntrypointKind::Local => (Vec::new(), BTreeSet::new()),
         };
 
-        let abort_id = self.generate_id();
-        let fresh_id = self.generate_id();
-        let entry = self.apps.entry(req.name.clone()).or_insert_with(|| Entry {
-            id: fresh_id,
-            abort_id: String::new(),
-            count: 0,
-            kind,
-            source: req.source.clone(),
-            settings: BTreeMap::new(),
-            secrets: BTreeMap::new(),
-            generated: BTreeMap::new(),
-            excluded: BTreeSet::new(),
-            headers: Vec::new(),
-            ready_to_render,
-            abort_requested: false,
-        });
+        let ready_id = self.generate_id(&[]);
+        let abort_id = self.generate_id(&[&ready_id]);
+        if !self.apps.contains_key(&req.name) {
+            let id = self.generate_id(&[&ready_id, &abort_id]);
+            self.apps.insert(
+                req.name.clone(),
+                Entry {
+                    id,
+                    ready_id: String::new(),
+                    abort_id: String::new(),
+                    count: 0,
+                    kind,
+                    source: req.source.clone(),
+                    settings: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    auth_headers: Vec::new(),
+                    auth_excluded: BTreeSet::new(),
+                    host_generated: BTreeMap::new(),
+                    host_excluded: BTreeSet::new(),
+                    host_headers: Vec::new(),
+                    ready_to_render,
+                    abort_requested: false,
+                },
+            );
+        }
+        let entry = self.apps.get_mut(&req.name).expect("inserted above");
 
         entry.count += 1;
         entry.kind = kind;
@@ -165,11 +200,13 @@ impl Registry {
         entry.settings = req.settings;
         entry.secrets = req.secrets;
         // Recomputed, not appended: Octo appended per serve, so a refcounted
-        // app accumulated duplicate Authorization headers.
-        entry.headers = headers;
-        entry.excluded.extend(excluded);
+        // app accumulated duplicate Authorization headers, and a credential
+        // dropped from settings stayed hidden forever.
+        entry.auth_headers = headers;
+        entry.auth_excluded = excluded;
         entry.ready_to_render = ready_to_render;
         entry.abort_requested = false;
+        entry.ready_id = ready_id;
         entry.abort_id = abort_id;
 
         tracing::info!(
@@ -181,6 +218,7 @@ impl Registry {
 
         Served {
             id: entry.id.clone(),
+            ready_id: entry.ready_id.clone(),
             abort_id: entry.abort_id.clone(),
             kind,
             ready_to_render,
@@ -207,6 +245,10 @@ impl Registry {
         self.apps.get(name).map(|e| e.id.as_str())
     }
 
+    pub fn ready_id(&self, name: &str) -> Option<&str> {
+        self.apps.get(name).map(|e| e.ready_id.as_str())
+    }
+
     pub fn abort_id(&self, name: &str) -> Option<&str> {
         self.apps.get(name).map(|e| e.abort_id.as_str())
     }
@@ -226,9 +268,13 @@ impl Registry {
         };
         let path = path.trim_start_matches('/');
         if path == "screenly.js" {
-            return Lookup::ScreenlyJs {
+            let entry = &self.apps[name];
+            return Lookup::ScreenlyJs(ScreenlyJsContext {
                 name: name.to_owned(),
-            };
+                settings: self.js_settings(name),
+                ready_id: entry.ready_id.clone(),
+                abort_id: entry.abort_id.clone(),
+            });
         }
         match self.apps[name].source.lookup(path) {
             Some(file) => Lookup::File {
@@ -239,10 +285,10 @@ impl Registry {
         }
     }
 
-    /// `POST /edge/ready/<id>`.
-    pub fn signal_ready(&mut self, id: &str) -> Signal {
-        let Some((name, entry)) = self.apps.iter_mut().find(|(_, e)| e.id == id) else {
-            tracing::info!("Ready signal for unknown id {}", for_log(id));
+    /// `POST /edge/ready/<ready_id>`.
+    pub fn signal_ready(&mut self, ready_id: &str) -> Signal {
+        let Some((name, entry)) = self.apps.iter_mut().find(|(_, e)| e.ready_id == ready_id) else {
+            tracing::info!("Ready signal for unknown ready id {}", for_log(ready_id));
             return Signal::NotFound;
         };
         if entry.ready_to_render {
@@ -273,8 +319,8 @@ impl Registry {
             return BTreeMap::new();
         };
         let mut merged = merge(&e.settings, &e.secrets);
-        merged.extend(e.generated.clone());
-        merged.retain(|k, _| !e.excluded.contains(k));
+        merged.extend(e.host_generated.clone());
+        merged.retain(|k, _| !e.auth_excluded.contains(k) && !e.host_excluded.contains(k));
         merged
     }
 
@@ -286,11 +332,18 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// Headers the webview must attach to a remote entrypoint's requests.
+    /// App-specific headers the webview must attach to a remote
+    /// entrypoint's requests: Basic/Bearer from settings, then whatever host
+    /// auth flows set. Device headers (`X-Screenly-*`) are added by
+    /// [`crate::EdgeServer::http_headers`], which knows the metadata.
     pub fn http_headers(&self, name: &str) -> Vec<(String, String)> {
         self.apps
             .get(name)
-            .map(|e| e.headers.clone())
+            .map(|e| {
+                let mut headers = e.auth_headers.clone();
+                headers.extend(e.host_headers.iter().cloned());
+                headers
+            })
             .unwrap_or_default()
     }
 
@@ -309,21 +362,25 @@ impl Registry {
     /// Host-side auth hook: expose `key` to the page (e.g. an embed token).
     pub fn set_generated_setting(&mut self, name: &str, key: &str, value: &str) {
         if let Some(e) = self.apps.get_mut(name) {
-            e.generated.insert(key.to_owned(), value.to_owned());
+            e.host_generated.insert(key.to_owned(), value.to_owned());
         }
     }
 
     /// Host-side auth hook: hide `key` from the page.
     pub fn exclude_setting(&mut self, name: &str, key: &str) {
         if let Some(e) = self.apps.get_mut(name) {
-            e.excluded.insert(key.to_owned());
+            e.host_excluded.insert(key.to_owned());
         }
     }
 
-    /// Host-side auth hook: attach a header (e.g. an OAuth bearer token).
-    pub fn add_http_header(&mut self, name: &str, key: &str, value: &str) {
+    /// Host-side auth hook: set a header (e.g. an OAuth bearer token).
+    /// Replaces an earlier host header of the same name (case-insensitive),
+    /// so re-running a login flow on every serve does not pile up copies.
+    /// Survives re-serves, so the page still on screen keeps its token.
+    pub fn set_http_header(&mut self, name: &str, key: &str, value: &str) {
         if let Some(e) = self.apps.get_mut(name) {
-            e.headers.push((key.to_owned(), value.to_owned()));
+            e.host_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+            e.host_headers.push((key.to_owned(), value.to_owned()));
         }
     }
 
@@ -333,12 +390,17 @@ impl Registry {
         }
     }
 
-    /// Random 64-bit id, unique across both `id` and `abort_id` of every app.
-    fn generate_id(&self) -> String {
-        let mut rng = rand::thread_rng();
+    /// Random 64-bit id from the OS-seeded CSPRNG, unique across every id of
+    /// every app and the ids in `taken` (minted earlier in the same serve).
+    fn generate_id(&self, taken: &[&str]) -> String {
         loop {
-            let id = rng.gen::<u64>().to_string();
-            if !self.apps.values().any(|e| e.id == id || e.abort_id == id) {
+            let id = rand::random::<u64>().to_string();
+            let clash = taken.contains(&id.as_str())
+                || self
+                    .apps
+                    .values()
+                    .any(|e| e.id == id || e.ready_id == id || e.abort_id == id);
+            if !clash {
                 return id;
             }
         }
@@ -431,10 +493,14 @@ mod tests {
             Lookup::File { content_type, .. } => assert_eq!(content_type, "text/html"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(
-            r.lookup(&s.id, "/screenly.js"),
-            Lookup::ScreenlyJs { name: "app".into() }
-        );
+        match r.lookup(&s.id, "/screenly.js") {
+            Lookup::ScreenlyJs(ctx) => {
+                assert_eq!(ctx.name, "app");
+                assert_eq!(ctx.ready_id, s.ready_id);
+                assert_eq!(ctx.abort_id, s.abort_id);
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(r.lookup(&s.id, "missing.css"), Lookup::NotFound);
         assert_eq!(r.lookup("nope", "index.html"), Lookup::NotFound);
     }
@@ -448,10 +514,10 @@ mod tests {
         let s = r.serve(rq);
         assert!(!s.ready_to_render);
         assert_eq!(
-            r.signal_ready(&s.id),
+            r.signal_ready(&s.ready_id),
             Signal::Accepted(Event::ReadyForRender { name: "app".into() })
         );
-        assert_eq!(r.signal_ready(&s.id), Signal::Duplicate);
+        assert_eq!(r.signal_ready(&s.ready_id), Signal::Duplicate);
         assert_eq!(r.signal_ready("nope"), Signal::NotFound);
     }
 
@@ -482,6 +548,73 @@ mod tests {
             Signal::Accepted(Event::Aborted { name: "app".into() })
         );
         assert_eq!(r.signal_abort(&second.abort_id), Signal::Duplicate);
+    }
+
+    #[test]
+    fn previous_serve_cannot_mark_current_one_ready() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let on_screen = r.serve(rq.clone());
+        assert!(matches!(
+            r.signal_ready(&on_screen.ready_id),
+            Signal::Accepted(_)
+        ));
+        let preloading = r.serve(rq);
+        assert_eq!(on_screen.id, preloading.id, "file id is shared");
+        assert_ne!(on_screen.ready_id, preloading.ready_id);
+        // The page on screen signals again (e.g. after a data refresh).
+        assert_eq!(r.signal_ready(&on_screen.ready_id), Signal::NotFound);
+        assert_eq!(
+            r.signal_ready(&preloading.ready_id),
+            Signal::Accepted(Event::ReadyForRender { name: "app".into() })
+        );
+    }
+
+    #[test]
+    fn ids_are_distinct_within_a_serve() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let s = r.serve(req(&f, "app", "index.html", &[]));
+        assert_ne!(s.id, s.ready_id);
+        assert_ne!(s.id, s.abort_id);
+        assert_ne!(s.ready_id, s.abort_id);
+    }
+
+    #[test]
+    fn host_headers_survive_reserve_and_do_not_duplicate() {
+        let f = fixture();
+        let mut r = Registry::new();
+        r.serve(req(&f, "app", "https://example.com", &[]));
+        r.set_http_header("app", "Authorization", "Bearer one");
+        r.serve(req(&f, "app", "https://example.com", &[]));
+        assert_eq!(
+            r.http_headers("app"),
+            vec![("Authorization".to_string(), "Bearer one".to_string())]
+        );
+        r.set_http_header("app", "authorization", "Bearer two");
+        assert_eq!(
+            r.http_headers("app"),
+            vec![("authorization".to_string(), "Bearer two".to_string())]
+        );
+    }
+
+    #[test]
+    fn credential_exclusion_follows_current_settings() {
+        let f = fixture();
+        let mut r = Registry::new();
+        r.serve(req(
+            &f,
+            "app",
+            "https://example.com",
+            &[(BEARER_TOKEN, "t")],
+        ));
+        assert!(!r.js_settings("app").contains_key(BEARER_TOKEN));
+        // Same app re-served as a local app: no header, so nothing to hide.
+        r.serve(req(&f, "app", "index.html", &[(BEARER_TOKEN, "t")]));
+        assert!(r.http_headers("app").is_empty());
+        assert_eq!(r.js_settings("app")[BEARER_TOKEN], "t");
     }
 
     #[test]

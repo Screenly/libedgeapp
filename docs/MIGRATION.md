@@ -8,7 +8,7 @@ Screenly/Anthias `5555c448`.
 | Concern | CLI (`src/commands/edge_app/server.rs`) | Octo (`viewer/screenly-lib/edge-apps/`) | libedgeapp |
 |---|---|---|---|
 | `screenly.js` generator | own copy | `screenlyjsgenerator.cpp` | `screenly_js::render` |
-| `signalReadyForRendering` | `function() {}` | POSTs `/edge/ready/<id>` | POSTs, or a logging no-op in emulator mode |
+| `signalReadyForRendering` | `function() {}` | POSTs `/edge/ready/<id>` (the app id, so the outgoing page can mark its replacement ready) | POSTs `/edge/ready/<ready_id>` (minted per serve), or a logging no-op in emulator mode |
 | `signalAbort` | **missing**, so apps calling it throw under the emulator | POSTs `/edge/abort/<abort_id>` | always present |
 | `cors_proxy_url` | `:8080` (nothing listens there) | `:3030` (`warp-cors` in the snap) | configurable, default 3030; the CLI keeps 8080 for now |
 | File serving | whole directory minus `.ignore` | `file_tree` only, canonical containment check | both, through the one containment check |
@@ -16,9 +16,19 @@ Screenly/Anthias `5555c448`.
 | Remote auth headers | none | Basic/Bearer from settings, hidden from JS | same |
 | Mock metadata | all six fields required (this tripped Anthias) | n/a | every field optional, unknown fields pass through |
 
-One Octo bug is fixed in the port: `updateHeadersAndSecretsForAuth` appended
-headers on every serve, so a refcounted remote app collected duplicate
-`Authorization` headers. The registry now recomputes them per serve.
+Bugs fixed in the port:
+
+- Octo: `updateHeadersAndSecretsForAuth` appended headers on every serve, so a
+  refcounted remote app collected duplicate `Authorization` headers. They are
+  now recomputed per serve; host-set headers replace by name.
+- Octo: ready was keyed on the app id, which is shared by the page on screen
+  and the page preloading behind it, so a repeat ready from the old page let
+  the new one on screen before it had rendered. Ready now has a per-serve id,
+  like abort.
+- CLI: `.ignore` wildcards only escaped `.`, so `+`, `(`, `?` acted as regex
+  syntax and `file(1)*.txt` never matched its file. Patterns are now fully
+  escaped. A symlink to an ignored file no longer serves it under another
+  name.
 
 ## Repository
 
@@ -84,7 +94,8 @@ Octo already links Rust into the viewer: `furiousfilter` is built with
 1. `libedgeapp-cxx` wraps `EdgeServer` with a `cxx::bridge`: `start`,
    `port`, `serve`, `stop`, `app_id`, `js_settings`, `http_headers`,
    `inject_script`, `set_metadata`, `set_secrets`, and the auth hooks
-   `set_generated_setting` / `exclude_setting` / `add_http_header`. Events
+   `set_generated_setting` / `exclude_setting` / `set_http_header`, plus
+   `shutdown`. Events
    reach C++ through a callback that the Qt side forwards with
    `QMetaObject::invokeMethod(..., Qt::QueuedConnection)` so the signals
    still fire on the GUI thread.
@@ -102,7 +113,8 @@ Octo already links Rust into the viewer: `furiousfilter` is built with
    `updateMetadata`.
 5. Tests: `tests/testedgeserver.cpp` maps one-to-one onto the registry and
    server tests here (containment, refcount, ready/abort once, previous serve
-   cannot abort, auth exclusion, inject script). Keep a thin gtest smoke test
+   can neither ready nor abort the current one, auth exclusion, inject
+   script). Keep a thin gtest smoke test
    over the bridge, and drop the rest once parity is confirmed.
 6. Roll out behind a build flag (`USE_LIBEDGEAPP`) for one release, on a
    canary group first.
