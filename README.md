@@ -38,6 +38,22 @@ so a page that is being replaced can neither mark its replacement ready nor
 abort it. Octo used the app id for ready, which let the outgoing page mark
 the incoming one ready early.
 
+## Signals
+
+An app tells the player about itself through two calls in `screenly.js`:
+
+- `screenly.signalReadyForRendering()`: "I have rendered, show me". This only
+  matters for apps with `ready_signal: true`; the host gets
+  `Event::ReadyForRender` and can swap the app on screen.
+- `screenly.signalAbort()`: the inverse, "do not show me" (no data, a failed
+  login, nothing to display right now). The host gets `Event::Aborted` and
+  should skip the app. Abort works whether or not the app uses the ready
+  signal, and can arrive after ready.
+
+Each fires at most once per serve. Players serve the app again for its next
+slot; the CLI emulator sets `rearm_on_load` so every browser reload can
+signal again.
+
 `screenly.metadata` always carries `coordinates`, `hardware`, `hostname`,
 `location`, `screen_name`, `screenly_version` and `tags` (`null`/`[]` when
 unknown), so apps can index into them without guarding.

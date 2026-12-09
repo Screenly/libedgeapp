@@ -137,6 +137,9 @@ struct Entry {
     host_excluded: BTreeSet<String>,
     /// Host auth flows: headers (e.g. an OAuth bearer token), one per name.
     host_headers: Vec<(String, String)>,
+    /// Whether this serve waits for the ready signal (manifest or legacy
+    /// setting); what [`Registry::rearm`] restores.
+    waits_for_ready: bool,
     ready_to_render: bool,
     abort_requested: bool,
 }
@@ -187,6 +190,7 @@ impl Registry {
                     host_generated: BTreeMap::new(),
                     host_excluded: BTreeSet::new(),
                     host_headers: Vec::new(),
+                    waits_for_ready: !ready_to_render,
                     ready_to_render,
                     abort_requested: false,
                 },
@@ -205,6 +209,7 @@ impl Registry {
         entry.auth_headers = headers;
         entry.auth_excluded = excluded;
         entry.ready_to_render = ready_to_render;
+        entry.waits_for_ready = !ready_to_render;
         entry.abort_requested = false;
         entry.ready_id = ready_id;
         entry.abort_id = abort_id;
@@ -310,6 +315,16 @@ impl Registry {
         }
         entry.abort_requested = true;
         Signal::Accepted(Event::Aborted { name: name.clone() })
+    }
+
+    /// Lets the current serve signal ready and abort again, keeping its ids.
+    /// For dev emulators, where reloading the page is a new run of the app;
+    /// players serve again instead.
+    pub fn rearm(&mut self, name: &str) {
+        if let Some(e) = self.apps.get_mut(name) {
+            e.ready_to_render = !e.waits_for_ready;
+            e.abort_requested = false;
+        }
     }
 
     /// Settings as the page sees them: settings, overridden by secrets, plus
@@ -615,6 +630,27 @@ mod tests {
         r.serve(req(&f, "app", "index.html", &[(BEARER_TOKEN, "t")]));
         assert!(r.http_headers("app").is_empty());
         assert_eq!(r.js_settings("app")[BEARER_TOKEN], "t");
+    }
+
+    #[test]
+    fn rearm_lets_the_same_serve_signal_again() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let s = r.serve(rq);
+        assert!(matches!(r.signal_ready(&s.ready_id), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&s.abort_id), Signal::Accepted(_)));
+        assert_eq!(r.signal_ready(&s.ready_id), Signal::Duplicate);
+        assert_eq!(r.signal_abort(&s.abort_id), Signal::Duplicate);
+        r.rearm("app");
+        assert!(matches!(r.signal_ready(&s.ready_id), Signal::Accepted(_)));
+        assert!(matches!(r.signal_abort(&s.abort_id), Signal::Accepted(_)));
+
+        // An app that never waits for ready stays ready after a rearm.
+        let s2 = r.serve(req(&f, "other", "index.html", &[]));
+        r.rearm("other");
+        assert_eq!(r.signal_ready(&s2.ready_id), Signal::Duplicate);
     }
 
     #[test]

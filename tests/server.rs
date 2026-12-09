@@ -411,3 +411,45 @@ async fn concurrent_shutdowns_on_clones_all_wait_for_the_server_to_stop() {
     let url = format!("http://127.0.0.1:{}/", server.port());
     assert!(reqwest::get(&url).await.is_err());
 }
+
+#[tokio::test]
+async fn abort_reaches_the_host_and_rearm_on_load_reports_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let config = ServerConfig {
+        rearm_on_load: true,
+        ..Default::default()
+    };
+    let (server, mut events) = EdgeServer::start(config, Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let js_url = format!("{}screenly.js?version=1", server.base_url(&served.id));
+    let abort = format!(
+        "http://127.0.0.1:{}/edge/abort/{}",
+        server.port(),
+        served.abort_id
+    );
+    let client = reqwest::Client::new();
+
+    for _load in 0..2 {
+        // A page load fetches screenly.js, then the app calls signalAbort().
+        let js = client
+            .get(&js_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(js.contains(&format!("/edge/abort/{}", served.abort_id)));
+        assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Aborted { name: "app".into() })
+        );
+        // A second abort within the same load is not reported again.
+        assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
+        assert!(events.try_recv().is_err());
+    }
+}

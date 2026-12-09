@@ -62,6 +62,10 @@ pub struct ServerConfig {
     /// When `false`, `screenly.js` signal functions are no-ops (CLI emulator).
     pub signal_endpoints: bool,
     pub mock_data: Option<MockDataProvider>,
+    /// Dev emulators: every `screenly.js` load re-arms the app's ready and
+    /// abort signals (see [`Registry::rearm`]), so each browser reload can
+    /// report them again. Players leave this off and serve again instead.
+    pub rearm_on_load: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -71,6 +75,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("cors_proxy_url", &self.cors_proxy_url)
             .field("signal_endpoints", &self.signal_endpoints)
             .field("mock_data", &self.mock_data.is_some())
+            .field("rearm_on_load", &self.rearm_on_load)
             .finish()
     }
 }
@@ -82,6 +87,7 @@ impl Default for ServerConfig {
             cors_proxy_url: format!("http://127.0.0.1:{DEFAULT_CORS_PROXY_PORT}"),
             signal_endpoints: true,
             mock_data: None,
+            rearm_on_load: false,
         }
     }
 }
@@ -257,7 +263,15 @@ async fn serve_path(
     // `lookup` canonicalises paths; keep it off the async workers.
     let lookup = {
         let shared = shared.clone();
-        tokio::task::spawn_blocking(move || shared.registry.lock().lookup(&id, &path)).await
+        tokio::task::spawn_blocking(move || {
+            let mut registry = shared.registry.lock();
+            let lookup = registry.lookup(&id, &path);
+            if let (true, Lookup::ScreenlyJs(ctx)) = (shared.config.rearm_on_load, &lookup) {
+                registry.rearm(&ctx.name);
+            }
+            lookup
+        })
+        .await
     };
     let Ok(lookup) = lookup else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
