@@ -453,3 +453,66 @@ async fn abort_reaches_the_host_and_rearm_on_load_reports_it_again() {
         assert!(events.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn rejected_screenly_js_requests_do_not_rearm_signals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let mock_present = Arc::new(AtomicBool::new(true));
+    let flag = mock_present.clone();
+    let config = ServerConfig {
+        rearm_on_load: true,
+        mock_data: Some(Arc::new(move |_name: &str| {
+            flag.load(Ordering::SeqCst)
+                .then(libedgeapp::MockData::default)
+        })),
+        ..Default::default()
+    };
+    let (server, mut events) = EdgeServer::start(config, Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let base = server.base_url(&served.id);
+    let abort = format!(
+        "http://127.0.0.1:{}/edge/abort/{}",
+        server.port(),
+        served.abort_id
+    );
+    let client = reqwest::Client::new();
+
+    let ok = client
+        .get(format!("{base}screenly.js?version=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    client.post(&abort).send().await.unwrap();
+    assert_eq!(
+        events.recv().await,
+        Some(Event::Aborted { name: "app".into() })
+    );
+
+    // Neither a bad version nor a 404 from missing mock data is a page load.
+    let bad = client
+        .get(format!("{base}screenly.js?version=2"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 404);
+    mock_present.store(false, Ordering::SeqCst);
+    let missing = client
+        .get(format!("{base}screenly.js?version=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    client.post(&abort).send().await.unwrap();
+    assert!(
+        events.try_recv().is_err(),
+        "duplicate abort must not be reported"
+    );
+}

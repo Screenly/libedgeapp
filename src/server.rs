@@ -263,15 +263,7 @@ async fn serve_path(
     // `lookup` canonicalises paths; keep it off the async workers.
     let lookup = {
         let shared = shared.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut registry = shared.registry.lock();
-            let lookup = registry.lookup(&id, &path);
-            if let (true, Lookup::ScreenlyJs(ctx)) = (shared.config.rearm_on_load, &lookup) {
-                registry.rearm(&ctx.name);
-            }
-            lookup
-        })
-        .await
+        tokio::task::spawn_blocking(move || shared.registry.lock().lookup(&id, &path)).await
     };
     let Ok(lookup) = lookup else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -286,7 +278,19 @@ async fn serve_path(
                 tracing::warn!("Invalid or missing screenly.js version requested");
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let body = tokio::task::spawn_blocking(move || render_screenly_js(&shared, ctx)).await;
+            let body = tokio::task::spawn_blocking(move || {
+                let name = ctx.name.clone();
+                let body = render_screenly_js(&shared, ctx)?;
+                // Re-arm only once the page is actually getting a script: a
+                // rejected request (bad version, missing mock data) is not a
+                // new page load, and must not let the loaded page's duplicate
+                // signals through again.
+                if shared.config.rearm_on_load {
+                    shared.registry.lock().rearm(&name);
+                }
+                Some(body)
+            })
+            .await;
             let Ok(Some(body)) = body else {
                 return StatusCode::NOT_FOUND.into_response();
             };
