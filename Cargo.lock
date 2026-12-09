@@ -455,7 +455,7 @@ name = "libedgeapp"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "mime_guess",
  "parking_lot",
  "rand",

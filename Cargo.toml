@@ -18,7 +18,7 @@ default = ["server"]
 server = ["dep:axum", "dep:tokio", "dep:tower", "dep:tower-http"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 mime_guess = "2.0"
 parking_lot = "0.12"
 rand = "0.9"
