@@ -555,3 +555,51 @@ async fn rejected_screenly_js_requests_do_not_start_a_new_load() {
         "duplicate abort must not be reported"
     );
 }
+
+#[tokio::test]
+async fn concurrent_loads_of_one_serve_all_get_screenly_js() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let config = ServerConfig {
+        rearm_on_load: true,
+        ..Default::default()
+    };
+    let (server, mut events) = EdgeServer::start(config, Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let js_url = format!("{}screenly.js?version=1", server.base_url(&served.id));
+    let client = reqwest::Client::new();
+
+    // Many tabs / quick reloads at once: none of them may 404.
+    let loads = (0..32).map(|_| {
+        let (client, url) = (client.clone(), js_url.clone());
+        tokio::spawn(async move { client.get(&url).send().await.unwrap() })
+    });
+    let mut pages = Vec::new();
+    for load in loads {
+        let resp = load.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        pages.push(resp.text().await.unwrap());
+    }
+
+    // Exactly one of them is the live load; its abort is reported.
+    let mut accepted = 0;
+    for page in &pages {
+        if client
+            .post(signal_url(page, "abort"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            == 200
+        {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(
+        events.recv().await,
+        Some(Event::Aborted { name: "app".into() })
+    );
+}

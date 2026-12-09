@@ -288,10 +288,12 @@ async fn serve_path(
                 // In emulator mode each served script is a new page load with
                 // its own ready/abort ids, so signals from an earlier load
                 // cannot be counted for this one. `rearm` is keyed on the
-                // serve this request was looked up for, and returns `None`
-                // (404) if that serve has since been stopped or replaced.
+                // serve this request was looked up for (not on its ids, which
+                // a concurrent load may already have rotated), and returns
+                // `None` (404) only if that serve has been stopped or replaced.
                 let ctx = if shared.config.rearm_on_load {
-                    let (ready_id, abort_id) = shared.registry.lock().rearm(&ctx.ready_id)?;
+                    let (ready_id, abort_id) =
+                        shared.registry.lock().rearm(&ctx.name, ctx.serve_seq)?;
                     ScreenlyJsContext {
                         ready_id,
                         abort_id,
