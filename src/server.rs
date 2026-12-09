@@ -279,14 +279,15 @@ async fn serve_path(
                 return StatusCode::NOT_FOUND.into_response();
             }
             let body = tokio::task::spawn_blocking(move || {
-                let name = ctx.name.clone();
+                let ready_id = ctx.ready_id.clone();
                 let body = render_screenly_js(&shared, ctx)?;
                 // Re-arm only once the page is actually getting a script: a
                 // rejected request (bad version, missing mock data) is not a
                 // new page load, and must not let the loaded page's duplicate
-                // signals through again.
+                // signals through again. Keyed on the serve this request was
+                // looked up for, so a late request cannot re-arm a newer one.
                 if shared.config.rearm_on_load {
-                    shared.registry.lock().rearm(&name);
+                    shared.registry.lock().rearm(&ready_id);
                 }
                 Some(body)
             })
