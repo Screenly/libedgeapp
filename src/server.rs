@@ -31,7 +31,6 @@ use mime_guess::mime::{self, Mime};
 use parking_lot::{Mutex, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 
@@ -105,7 +104,10 @@ struct Shared {
 pub struct EdgeServer {
     shared: Arc<Shared>,
     shutdown: Arc<watch::Sender<bool>>,
-    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Flips to `true` when the server task has finished. Every
+    /// `shutdown()` caller waits on its own receiver, so concurrent callers
+    /// on different clones all wait for the drain, not just the first.
+    stopped: watch::Receiver<bool>,
 }
 
 impl EdgeServer {
@@ -133,7 +135,8 @@ impl EdgeServer {
             .with_state(shared.clone());
 
         let (shutdown, mut shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(async move {
+        let (stopped_tx, stopped) = watch::channel(false);
+        tokio::spawn(async move {
             // Only an explicit shutdown stops the server. If every handle is
             // dropped the sender goes with them; keep serving in that case.
             let signal = async move {
@@ -148,6 +151,7 @@ impl EdgeServer {
                 tracing::error!("Edge app server stopped: {err}");
             }
             tracing::info!("Edge app server on {addr} shut down");
+            stopped_tx.send_replace(true);
         });
         tracing::info!("Edge app server listening on {addr}");
 
@@ -155,7 +159,7 @@ impl EdgeServer {
             Self {
                 shared,
                 shutdown: Arc::new(shutdown),
-                task: Arc::new(Mutex::new(Some(task))),
+                stopped,
             },
             rx,
         ))
@@ -164,11 +168,12 @@ impl EdgeServer {
     /// Stops accepting connections, lets in-flight requests finish, and
     /// waits for the server task to end. Idempotent; affects every clone.
     pub async fn shutdown(&self) {
-        let _ = self.shutdown.send(true);
-        let task = self.task.lock().take();
-        if let Some(task) = task {
-            let _ = task.await;
-        }
+        self.shutdown.send_replace(true);
+        let mut stopped = self.stopped.clone();
+        // Err means the task is gone without reporting, e.g. it panicked or
+        // the runtime is shutting down; either way there is nothing to wait
+        // for.
+        let _ = stopped.wait_for(|done| *done).await;
     }
 
     pub fn port(&self) -> u16 {

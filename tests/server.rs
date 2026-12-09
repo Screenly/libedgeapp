@@ -383,3 +383,31 @@ async fn screenly_js_points_at_the_current_serves_ids() {
     // Known metadata keys are present even with no device metadata.
     assert!(js.contains("\"tags\": []"));
 }
+
+// `#[tokio::test]` is single-threaded: the server task cannot run between
+// the two manual polls below, so both callers must still be waiting.
+#[tokio::test]
+async fn concurrent_shutdowns_on_clones_all_wait_for_the_server_to_stop() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let (a, b) = (server.clone(), server.clone());
+    let first = a.shutdown();
+    let second = b.shutdown();
+    tokio::pin!(first, second);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        matches!(second.as_mut().poll(&mut cx), Poll::Pending),
+        "a second caller returned before the server had stopped"
+    );
+
+    first.await;
+    second.await;
+    let url = format!("http://127.0.0.1:{}/", server.port());
+    assert!(reqwest::get(&url).await.is_err());
+}
