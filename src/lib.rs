@@ -25,7 +25,9 @@ pub mod server;
 
 pub use files::{AppRoot, AppSource, Ignorer};
 pub use metadata::{Metadata, MockData, MOCK_DATA_FILENAME};
-pub use registry::{EntrypointKind, Event, Lookup, Registry, ServeRequest, Served, Signal};
+pub use registry::{
+    EntrypointKind, Event, Lookup, Registry, ScreenlyJsContext, ServeRequest, Served, Signal,
+};
 #[cfg(feature = "server")]
 pub use server::{EdgeServer, MockDataProvider, ServerConfig};
 
@@ -36,5 +38,5 @@ pub enum Error {
     #[error("invalid .ignore pattern: {0}")]
     Ignore(#[from] regex::Error),
     #[error("invalid YAML: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_norway::Error),
 }

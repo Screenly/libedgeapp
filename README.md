@@ -26,11 +26,21 @@ sockets.
 
 ## HTTP contract
 
-Unchanged from Octo, so existing apps and QML keep working:
+Same paths as Octo, so the QML keeps working:
 
-- `GET /edge/<id>/<path>`: app files. `screenly.js?version=1` is virtual.
-- `POST /edge/ready/<id>`: `screenly.signalReadyForRendering()`.
+- `GET /edge/<id>/<path>`: app files, streamed, with `Range`/`HEAD` support.
+  `screenly.js?version=1` is virtual.
+- `POST /edge/ready/<ready_id>`: `screenly.signalReadyForRendering()`.
 - `POST /edge/abort/<abort_id>`: `screenly.signalAbort()`.
+
+`ready_id` and `abort_id` are minted per serve and written into `screenly.js`,
+so a page that is being replaced can neither mark its replacement ready nor
+abort it. Octo used the app id for ready, which let the outgoing page mark
+the incoming one ready early.
+
+`screenly.metadata` always carries `coordinates`, `hardware`, `hostname`,
+`location`, `screen_name`, `screenly_version` and `tags` (`null`/`[]` when
+unknown), so apps can index into them without guarding.
 
 ## Example
 
@@ -50,6 +60,10 @@ webview.load(server.entry_url(&served, "index.html"));
 if !served.ready_to_render {
     // wait for Event::ReadyForRender { name } on `events`
 }
+// Remote entrypoints: attach these to the webview's requests.
+let headers = server.http_headers(asset_id);
+// On exit:
+server.shutdown().await;
 ```
 
 See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.

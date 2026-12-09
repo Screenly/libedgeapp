@@ -1,30 +1,44 @@
 //! Loopback HTTP server in front of a [`Registry`].
 //!
-//! Routes (identical to Octo-Avenger's `EdgeServer`, so existing apps and the
+//! Routes (as in Octo-Avenger's `EdgeServer`, so existing apps and the
 //! players' QML keep working):
 //!
 //! * `GET  /edge/<id>/<path>` — app files; `screenly.js?version=1` is virtual.
-//! * `POST /edge/ready/<id>`  — `screenly.signalReadyForRendering()`.
+//! * `POST /edge/ready/<ready_id>` — `screenly.signalReadyForRendering()`.
 //! * `POST /edge/abort/<abort_id>` — `screenly.signalAbort()`.
 //!
-//! The server binds `127.0.0.1` only. Events the page raises are delivered on
+//! The ready and abort ids come from `screenly.js`, so pages never build
+//! these URLs themselves.
+//!
+//! The server binds `127.0.0.1` only. Files are streamed with `Range`, `HEAD`
+//! and conditional-request support, so `<video>` in an app can seek without
+//! the file being read into memory. Filesystem work runs on Tokio's blocking
+//! pool, never on the async workers. Events the page raises are delivered on
 //! an unbounded channel so the host's playback loop (Qt main thread, Python
 //! viewer, CLI) can consume them however it likes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use mime_guess::mime::{self, Mime};
+use parking_lot::{Mutex, RwLock};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tower::ServiceExt as _;
+use tower_http::services::ServeFile;
 
 use crate::metadata::{Metadata, MockData};
-use crate::registry::{Event, Lookup, Registry, ServeRequest, Served, Signal};
+use crate::registry::{
+    EntrypointKind, Event, Lookup, Registry, ScreenlyJsContext, ServeRequest, Served, Signal,
+};
 use crate::screenly_js::{self, ScreenlyJsEndpoints, SCREENLY_JS_VERSION};
 use crate::Error;
 
@@ -37,6 +51,8 @@ const NO_STORE: &str = "no-store, no-cache, must-revalidate, max-age=0";
 /// emulator pick up edits to `mock-data.yml` without a restart. `None` makes
 /// `screenly.js` 404, which is how the CLI reports missing mock data. The
 /// returned settings sit underneath the app's own settings and secrets.
+///
+/// Runs on Tokio's blocking pool, so reading a file here is fine.
 pub type MockDataProvider = Arc<dyn Fn(&str) -> Option<MockData> + Send + Sync>;
 
 #[derive(Clone)]
@@ -71,6 +87,8 @@ impl Default for ServerConfig {
     }
 }
 
+// `parking_lot` locks do not poison: a panic in one request must not turn
+// every later request into a panic and take the player's app server down.
 struct Shared {
     registry: Mutex<Registry>,
     metadata: RwLock<Metadata>,
@@ -80,10 +98,14 @@ struct Shared {
 }
 
 /// Handle to a running server. Cheap to clone; every clone drives the same
-/// registry.
+/// registry. The server runs until [`EdgeServer::shutdown`] is called;
+/// dropping handles does not stop it (the CLI hands out a URL and lets its
+/// handle go).
 #[derive(Clone)]
 pub struct EdgeServer {
     shared: Arc<Shared>,
+    shutdown: Arc<watch::Sender<bool>>,
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl EdgeServer {
@@ -104,20 +126,49 @@ impl EdgeServer {
         });
 
         let app = Router::new()
-            .route("/edge/ready/:id", post(ready))
-            .route("/edge/abort/:abort_id", post(abort))
-            .route("/edge/:id/", get(file_root))
-            .route("/edge/:id/*path", get(file))
+            .route("/edge/ready/{ready_id}", post(ready))
+            .route("/edge/abort/{abort_id}", post(abort))
+            .route("/edge/{id}/", get(file_root))
+            .route("/edge/{id}/{*path}", get(file))
             .with_state(shared.clone());
 
-        tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            // Only an explicit shutdown stops the server. If every handle is
+            // dropped the sender goes with them; keep serving in that case.
+            let signal = async move {
+                if shutdown_rx.wait_for(|stop| *stop).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            if let Err(err) = axum::serve(listener, app)
+                .with_graceful_shutdown(signal)
+                .await
+            {
                 tracing::error!("Edge app server stopped: {err}");
             }
+            tracing::info!("Edge app server on {addr} shut down");
         });
         tracing::info!("Edge app server listening on {addr}");
 
-        Ok((Self { shared }, rx))
+        Ok((
+            Self {
+                shared,
+                shutdown: Arc::new(shutdown),
+                task: Arc::new(Mutex::new(Some(task))),
+            },
+            rx,
+        ))
+    }
+
+    /// Stops accepting connections, lets in-flight requests finish, and
+    /// waits for the server task to end. Idempotent; affects every clone.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+        let task = self.task.lock().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -132,59 +183,92 @@ impl EdgeServer {
     /// URL the webview should load for a served app.
     pub fn entry_url(&self, served: &Served, entrypoint: &str) -> String {
         match served.kind {
-            crate::EntrypointKind::Remote => entrypoint.to_owned(),
-            crate::EntrypointKind::Local => format!("{}{entrypoint}", self.base_url(&served.id)),
+            EntrypointKind::Remote => entrypoint.to_owned(),
+            EntrypointKind::Local => format!("{}{entrypoint}", self.base_url(&served.id)),
         }
     }
 
     pub fn serve(&self, req: ServeRequest) -> Served {
-        self.registry().serve(req)
+        self.shared.registry.lock().serve(req)
     }
 
     pub fn stop(&self, name: &str) {
-        self.registry().stop(name)
+        self.shared.registry.lock().stop(name)
     }
 
     pub fn set_metadata(&self, metadata: Metadata) {
-        *self.shared.metadata.write().unwrap() = metadata;
+        *self.shared.metadata.write() = metadata;
+    }
+
+    /// Every header the webview must attach to a remote entrypoint's
+    /// requests: the device's `X-Screenly-*` headers, then the app's own
+    /// (Basic/Bearer from settings and whatever host auth flows set).
+    /// Empty for apps that are not served.
+    pub fn http_headers(&self, name: &str) -> Vec<(String, String)> {
+        let app = {
+            let registry = self.shared.registry.lock();
+            if !registry.is_served(name) {
+                return Vec::new();
+            }
+            registry.http_headers(name)
+        };
+        let mut headers = self.shared.metadata.read().http_headers();
+        headers.extend(app);
+        headers
     }
 
     /// Run `f` against the registry (auth hooks, settings queries, …).
+    /// Keep `f` short: requests wait on the same lock.
     pub fn with_registry<T>(&self, f: impl FnOnce(&mut Registry) -> T) -> T {
-        f(&mut self.registry())
-    }
-
-    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
-        self.shared.registry.lock().unwrap()
+        f(&mut self.shared.registry.lock())
     }
 }
 
 async fn file_root(
-    state: State<Arc<Shared>>,
+    State(shared): State<Arc<Shared>>,
     Path(id): Path<String>,
-    q: Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
 ) -> Response {
-    serve_path(&state, &id, "", &q)
+    serve_path(shared, id, String::new(), query, request).await
 }
 
 async fn file(
-    state: State<Arc<Shared>>,
+    State(shared): State<Arc<Shared>>,
     Path((id, path)): Path<(String, String)>,
-    q: Query<HashMap<String, String>>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
 ) -> Response {
-    serve_path(&state, &id, &path, &q)
+    serve_path(shared, id, path, query, request).await
 }
 
-fn serve_path(shared: &Shared, id: &str, path: &str, query: &HashMap<String, String>) -> Response {
-    let lookup = shared.registry.lock().unwrap().lookup(id, path);
+async fn serve_path(
+    shared: Arc<Shared>,
+    id: String,
+    path: String,
+    query: HashMap<String, String>,
+    request: Request,
+) -> Response {
+    // `lookup` canonicalises paths; keep it off the async workers.
+    let lookup = {
+        let shared = shared.clone();
+        tokio::task::spawn_blocking(move || shared.registry.lock().lookup(&id, &path)).await
+    };
+    let Ok(lookup) = lookup else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
     match lookup {
         Lookup::NotFound => StatusCode::NOT_FOUND.into_response(),
-        Lookup::ScreenlyJs { name } => {
-            if query.get("version").map(String::as_str) != Some(&SCREENLY_JS_VERSION.to_string()) {
+        Lookup::ScreenlyJs(ctx) => {
+            if query.get("version").map(String::as_str)
+                != Some(SCREENLY_JS_VERSION.to_string().as_str())
+            {
                 tracing::warn!("Invalid or missing screenly.js version requested");
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let Some(body) = render_screenly_js(shared, &name) else {
+            let body = tokio::task::spawn_blocking(move || render_screenly_js(&shared, ctx)).await;
+            let Ok(Some(body)) = body else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             (
@@ -198,70 +282,59 @@ fn serve_path(shared: &Shared, id: &str, path: &str, query: &HashMap<String, Str
             )
                 .into_response()
         }
-        Lookup::File { path, content_type } => match std::fs::read(&path) {
-            Ok(bytes) => {
-                let ct = HeaderValue::from_str(&content_type)
-                    .unwrap_or(HeaderValue::from_static("application/octet-stream"));
-                (
-                    [
-                        (header::CONTENT_TYPE, ct),
-                        (header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE)),
-                    ],
-                    bytes,
-                )
-                    .into_response()
+        Lookup::File { path, content_type } => {
+            // The blob on disk is content-addressed and has no extension, so
+            // the type comes from the requested name, not the file.
+            let mime: Mime = content_type
+                .parse()
+                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            match ServeFile::new_with_mime(&path, &mime)
+                .oneshot(request)
+                .await
+            {
+                Ok(response) => {
+                    let mut response = response.map(Body::new);
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+                    response
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to serve {}: {err}", path.display());
+                    StatusCode::NOT_FOUND.into_response()
+                }
             }
-            Err(err) => {
-                tracing::warn!("Failed to read {}: {err}", path.display());
-                StatusCode::NOT_FOUND.into_response()
-            }
-        },
+        }
     }
 }
 
-fn render_screenly_js(shared: &Shared, name: &str) -> Option<String> {
-    let mock = match &shared.config.mock_data {
-        Some(provider) => Some(provider(name)?),
-        None => None,
-    };
-    let (app_settings, id, abort_id): (BTreeMap<_, _>, _, _) = {
-        let reg = shared.registry.lock().unwrap();
-        (
-            reg.js_settings(name),
-            reg.app_id(name).unwrap_or_default().to_owned(),
-            reg.abort_id(name).unwrap_or_default().to_owned(),
-        )
-    };
+fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext) -> Option<String> {
     let base = format!("http://{}", shared.addr);
+    let signals = shared.config.signal_endpoints;
     let endpoints = ScreenlyJsEndpoints {
         cors_proxy_url: shared.config.cors_proxy_url.clone(),
-        ready_url: shared
-            .config
-            .signal_endpoints
-            .then(|| format!("{base}/edge/ready/{id}")),
-        abort_url: shared
-            .config
-            .signal_endpoints
-            .then(|| format!("{base}/edge/abort/{abort_id}")),
+        ready_url: signals.then(|| format!("{base}/edge/ready/{}", ctx.ready_id)),
+        abort_url: signals.then(|| format!("{base}/edge/abort/{}", ctx.abort_id)),
     };
-    let (metadata, settings) = match mock {
-        Some(mock) => {
+    let (metadata, settings) = match &shared.config.mock_data {
+        Some(provider) => {
+            let mock = provider(&ctx.name)?;
             let mut settings = mock.settings;
-            settings.extend(app_settings);
+            settings.extend(ctx.settings);
             (mock.metadata.to_json(), settings)
         }
-        None => (shared.metadata.read().unwrap().to_json(), app_settings),
+        None => (shared.metadata.read().to_json(), ctx.settings),
     };
     Some(screenly_js::render(&metadata, &settings, &endpoints))
 }
 
-async fn ready(State(shared): State<Arc<Shared>>, Path(id): Path<String>) -> StatusCode {
-    let signal = shared.registry.lock().unwrap().signal_ready(&id);
+async fn ready(State(shared): State<Arc<Shared>>, Path(ready_id): Path<String>) -> StatusCode {
+    let signal = shared.registry.lock().signal_ready(&ready_id);
     deliver(&shared, signal)
 }
 
 async fn abort(State(shared): State<Arc<Shared>>, Path(abort_id): Path<String>) -> StatusCode {
-    let signal = shared.registry.lock().unwrap().signal_abort(&abort_id);
+    let signal = shared.registry.lock().signal_abort(&abort_id);
     deliver(&shared, signal)
 }
 

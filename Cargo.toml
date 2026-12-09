@@ -3,7 +3,7 @@ name = "libedgeapp"
 version = "0.1.0"
 description = "Shared Screenly Edge App runtime: serving, screenly.js, ready/abort signalling"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/Screenly/libedgeapp"
 publish = false
@@ -15,21 +15,25 @@ name = "libedgeapp"
 default = ["server"]
 # Loopback HTTP server (axum/tokio). Off for consumers that only want the
 # sans-IO core, e.g. a host that keeps its own HTTP stack.
-server = ["dep:axum", "dep:tokio"]
+server = ["dep:axum", "dep:tokio", "dep:tower", "dep:tower-http"]
 
 [dependencies]
+base64 = "0.22"
 mime_guess = "2.0"
-rand = "0.8"
+parking_lot = "0.12"
+rand = "0.9"
 regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
-thiserror = "1.0"
+# Maintained fork of the archived serde_yaml; same API and YAML dialect.
+serde_norway = "0.9"
+thiserror = "2.0"
 tracing = "0.1"
-base64 = "0.22"
 
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"], optional = true }
 tokio = { version = "1.32", features = ["rt-multi-thread", "net", "sync", "macros"], optional = true }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+tower-http = { version = "0.6", default-features = false, features = ["fs"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

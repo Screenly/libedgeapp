@@ -126,7 +126,11 @@ impl Ignorer {
             if pattern.ends_with('/') {
                 patterns.push(format!("^{}.*$", regex::escape(pattern)));
             } else if pattern.contains('*') {
-                let converted = pattern.replace('.', r"\.").replace('*', r".*");
+                // Escape everything, then turn the escaped `*` back into a
+                // wildcard. Escaping only `.` (as the CLI did) let `+`, `(`,
+                // `?` etc. act as regex syntax, so `file(1)*.txt` never
+                // matched the file it names.
+                let converted = regex::escape(pattern).replace(r"\*", ".*");
                 patterns.push(format!("^{converted}$"));
             } else {
                 patterns.push(format!("^{}$", regex::escape(pattern)));
@@ -195,7 +199,20 @@ impl AppSource {
                 if ignorer.is_ignored(&normalised) {
                     return None;
                 }
-                root.resolve(&normalised)
+                let resolved = root.resolve(&normalised)?;
+                // Check again by what the name resolves to, so a symlink to an
+                // ignored file cannot serve it under another name.
+                let canonical_root = root.path().canonicalize().ok()?;
+                let target = resolved.strip_prefix(&canonical_root).ok()?;
+                let target = target.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+                if ignorer.is_ignored(&target) {
+                    tracing::warn!(
+                        "Refusing {}: it resolves to an ignored file",
+                        for_log(name.as_str())
+                    );
+                    return None;
+                }
+                Some(resolved)
             }
         }
     }
@@ -349,6 +366,31 @@ mod tests {
         assert!(!ig.is_ignored("index.html"));
         // A blank line must not ignore everything (CLI #321).
         assert!(!Ignorer::from_rules("\n").unwrap().is_ignored("index.html"));
+    }
+
+    #[test]
+    fn ignorer_treats_regex_metacharacters_literally() {
+        let ig = Ignorer::from_rules("file(1)*.txt\na+b*\nwhat?.md").unwrap();
+        assert!(ig.is_ignored("file(1) copy.txt"));
+        assert!(!ig.is_ignored("file1.txt"));
+        assert!(ig.is_ignored("a+b.js"));
+        assert!(!ig.is_ignored("aab.x"));
+        assert!(ig.is_ignored("what?.md"));
+        assert!(!ig.is_ignored("whats.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_refuses_symlink_to_an_ignored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("secret.txt"), "x").unwrap();
+        fs::write(dir.path().join(".ignore"), "secret.txt\n").unwrap();
+        std::os::unix::fs::symlink("secret.txt", dir.path().join("innocent.txt")).unwrap();
+        fs::write(dir.path().join("ok.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("ok.txt", dir.path().join("alias.txt")).unwrap();
+        let src = AppSource::directory(dir.path()).unwrap();
+        assert!(src.lookup("innocent.txt").is_none());
+        assert!(src.lookup("alias.txt").is_some());
     }
 
     #[test]

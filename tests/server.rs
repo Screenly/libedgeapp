@@ -84,7 +84,7 @@ async fn serves_files_screenly_js_and_signals() {
     let js = js.text().await.unwrap();
     assert!(js.contains("\"hostname\": \"player-1\""));
     assert!(js.contains("\"greeting\": \"hi\""));
-    assert!(js.contains(&format!("/edge/ready/{}", served.id)));
+    assert!(js.contains(&format!("/edge/ready/{}", served.ready_id)));
     assert!(js.contains(&format!("/edge/abort/{}", served.abort_id)));
     assert!(js.contains("http://127.0.0.1:3030"));
 
@@ -108,7 +108,7 @@ async fn serves_files_screenly_js_and_signals() {
     );
 
     let origin = format!("http://127.0.0.1:{}", server.port());
-    let ready = format!("{origin}/edge/ready/{}", served.id);
+    let ready = format!("{origin}/edge/ready/{}", served.ready_id);
     assert_eq!(client.post(&ready).send().await.unwrap().status(), 200);
     assert_eq!(client.post(&ready).send().await.unwrap().status(), 200);
     assert_eq!(
@@ -253,4 +253,133 @@ async fn mock_data_provider_is_read_per_request_and_can_404() {
         js.contains("\"s\": \"secret\""),
         "secrets override mock settings"
     );
+}
+
+fn blob_request(root: &std::path::Path, name: &str, blob: &str, entrypoint: &str) -> ServeRequest {
+    ServeRequest {
+        name: "app".into(),
+        entrypoint: entrypoint.into(),
+        ready_signal: false,
+        source: AppSource::file_tree(root, [(name.to_string(), blob.to_string())].into()),
+        settings: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn files_support_range_and_head_with_the_requested_names_type() {
+    let dir = tempfile::tempdir().unwrap();
+    // Content-addressed blob: no extension, so the type must come from the name.
+    fs::write(dir.path().join("Xy7blob"), b"0123456789").unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(
+        dir.path(),
+        "media/clip.mp4",
+        "Xy7blob",
+        "index.html",
+    ));
+    let url = format!("{}media/clip.mp4", server.base_url(&served.id));
+    let client = reqwest::Client::new();
+
+    let partial = client
+        .get(&url)
+        .header("Range", "bytes=2-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()["content-type"], "video/mp4");
+    assert_eq!(partial.headers()["content-range"], "bytes 2-5/10");
+    assert!(partial.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("no-store"));
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), b"2345");
+
+    let head = client.head(&url).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], "10");
+    assert_eq!(head.headers()["accept-ranges"], "bytes");
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_server_and_dropping_handles_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let url = format!("{}index.html", server.base_url(&served.id));
+
+    // A dropped clone must not take the server down.
+    drop(server.clone());
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
+
+    server.shutdown().await;
+    server.shutdown().await; // idempotent
+    assert!(
+        reqwest::get(&url).await.is_err(),
+        "connection should be refused"
+    );
+}
+
+#[tokio::test]
+async fn http_headers_combine_device_and_app_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = Metadata {
+        hostname: Some("player-1".into()),
+        ..Default::default()
+    };
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), metadata)
+        .await
+        .unwrap();
+    let mut req = blob_request(dir.path(), "index.html", "blob", "https://example.com");
+    req.settings
+        .insert("screenly_http_bearer_token".into(), "t".into());
+    server.serve(req);
+    let headers = server.http_headers("app");
+    assert!(headers.contains(&("X-Screenly-hostname".into(), "player-1".into())));
+    assert!(headers.contains(&("Authorization".into(), "Bearer t".into())));
+    assert!(server.http_headers("unknown").is_empty());
+}
+
+#[tokio::test]
+async fn screenly_js_for_a_stopped_app_is_404() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let url = format!("{}screenly.js?version=1", server.base_url(&served.id));
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
+    server.stop("app");
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn screenly_js_points_at_the_current_serves_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "x").unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let first = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let second = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    let js = reqwest::get(format!(
+        "{}screenly.js?version=1",
+        server.base_url(&second.id)
+    ))
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(js.contains(&format!("/edge/ready/{}", second.ready_id)));
+    assert!(!js.contains(&format!("/edge/ready/{}", first.ready_id)));
+    // Known metadata keys are present even with no device metadata.
+    assert!(js.contains("\"tags\": []"));
 }
