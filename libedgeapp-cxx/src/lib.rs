@@ -90,7 +90,8 @@ mod ffi {
         /// Writes the oldest waiting event to `event` and returns true, or
         /// returns false when none is left. Events from a serve that has since
         /// been replaced are skipped. Call until it returns false each time
-        /// `event_fd` turns readable; a wake-up may find none.
+        /// `event_fd` turns readable; a wake-up may find none. A host that
+        /// stops early is woken again for what is left.
         fn next_event(self: &Server, event: &mut Event) -> bool;
 
         fn serve(self: &Server, request: ServeRequest) -> Served;
@@ -141,6 +142,9 @@ struct Events {
     queue: mpsc::Receiver<libedgeapp::Event>,
     // Read end of a socket pair; the runtime writes a byte per event.
     wake: UnixStream,
+    // A second handle on the write end, to keep `wake` readable while events
+    // are left in `pending`.
+    rewake: UnixStream,
     // Taken off `queue` at the last wake-up, not handed out yet.
     pending: VecDeque<libedgeapp::Event>,
 }
@@ -161,6 +165,7 @@ fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
     let (wake, wake_writer) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     wake_writer.set_nonblocking(true)?;
+    let rewake = wake_writer.try_clone()?;
     let (events_tx, events) = mpsc::channel();
     runtime.spawn(async move {
         while let Some(event) = server_events.recv().await {
@@ -180,6 +185,7 @@ fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
         events: Mutex::new(Events {
             queue: events,
             wake,
+            rewake,
             pending: VecDeque::new(),
         }),
     }))
@@ -246,6 +252,12 @@ impl Server {
             // while handling the previous event counts.
             if !self.server.with_registry(|r| r.is_current(&event)) {
                 continue;
+            }
+            // The fd was drained when `pending` was filled. If the host stops
+            // before `false` (one event per wake-up, or a handler that
+            // throws), what is left must still wake it.
+            if !events.pending.is_empty() {
+                let _ = (&events.rewake).write(&[1]);
             }
             *out = match event {
                 libedgeapp::Event::ReadyForRender { name, .. } => Event {
@@ -402,6 +414,26 @@ mod tests {
         ready == 1
     }
 
+    /// Waits until `count` wake-up bytes are on the fd. The runtime writes
+    /// each after queueing its event, so `count` events are then queued.
+    fn wait_until_queued(server: &Server, count: i32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut available: libc::c_int = 0;
+            // SAFETY: FIONREAD writes one c_int through the pointer.
+            let result = unsafe { libc::ioctl(server.event_fd(), libc::FIONREAD, &mut available) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            if available >= count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{available} of {count} events queued"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn next(server: &Server) -> Option<Event> {
         let mut event = Event {
             kind: EventKind::ReadyForRender,
@@ -515,22 +547,33 @@ mod tests {
         serve(&server, true);
         page_signals_ready_and_abort(&server);
 
-        // Both are queued before the host handles either.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let first = loop {
-            if let Some(event) = next(&server) {
-                break event;
-            }
-            assert!(Instant::now() < deadline, "no event");
-            readable(&server, 50);
-        };
-        assert!(first.kind == EventKind::ReadyForRender);
-        std::thread::sleep(Duration::from_millis(100));
+        wait_until_queued(&server, 2);
 
+        let first = next(&server).expect("ready");
+        assert!(first.kind == EventKind::ReadyForRender);
         // Handling ready, the host serves the app again (a preload). The
-        // abort behind it came from the page being replaced.
+        // abort behind it, already queued, came from the page being replaced.
         serve(&server, true);
         assert!(next(&server).is_none(), "stale abort delivered");
+    }
+
+    #[test]
+    fn a_host_that_stops_early_is_woken_for_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        serve(&server, true);
+        page_signals_ready_and_abort(&server);
+        wait_until_queued(&server, 2);
+
+        // One event per wake-up, then back to the event loop.
+        assert!(next(&server).expect("ready").kind == EventKind::ReadyForRender);
+        assert!(
+            readable(&server, 0),
+            "an event is left, so the fd must stay readable"
+        );
+        assert!(next(&server).expect("abort").kind == EventKind::Aborted);
+        assert!(next(&server).is_none());
+        assert!(!readable(&server, 0));
     }
 
     #[test]

@@ -73,10 +73,9 @@ See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.
 `libedgeapp-cxx` exposes `EdgeServer` to C++ through
 [cxx](https://cxx.rs). It runs the server on its own Tokio runtime, so the
 host needs none. Page events are queued rather than called back: watch
-`event_fd()` in your event loop (Qt: `QSocketNotifier`) and call
-`next_event()` until it returns false when it turns readable, so nothing
-touches host objects from
-another thread.
+`event_fd()` in your event loop (Qt: `QSocketNotifier`) and, when it turns
+readable, call `next_event()` until it returns false. Nothing touches host
+objects from another thread.
 
 The crate is an `rlib`. A host wraps it in its own `staticlib` crate:
 
