@@ -80,10 +80,16 @@ pub struct Served {
 }
 
 /// Something the page did that the host's playback logic must react to.
+///
+/// Each event names the serve it came from. A host that handles events
+/// asynchronously (any host but one driving [`Registry`] inline) can see an
+/// event after it has served the same app again: check
+/// [`Registry::is_current`] first, or the page being replaced can mark its
+/// replacement ready or abort it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    ReadyForRender { name: String },
-    Aborted { name: String },
+    ReadyForRender { name: String, ready_id: String },
+    Aborted { name: String, abort_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,7 +311,10 @@ impl Registry {
             return Signal::Duplicate;
         }
         entry.ready_to_render = true;
-        Signal::Accepted(Event::ReadyForRender { name: name.clone() })
+        Signal::Accepted(Event::ReadyForRender {
+            name: name.clone(),
+            ready_id: ready_id.to_owned(),
+        })
     }
 
     /// `POST /edge/abort/<abort_id>`. Independent of readiness: an app may
@@ -319,7 +328,19 @@ impl Registry {
             return Signal::Duplicate;
         }
         entry.abort_requested = true;
-        Signal::Accepted(Event::Aborted { name: name.clone() })
+        Signal::Accepted(Event::Aborted {
+            name: name.clone(),
+            abort_id: abort_id.to_owned(),
+        })
+    }
+
+    /// False once the app has been served again (or stopped) since `event`
+    /// was raised: the event belongs to a page that is being replaced.
+    pub fn is_current(&self, event: &Event) -> bool {
+        match event {
+            Event::ReadyForRender { name, ready_id } => self.ready_id(name) == Some(ready_id),
+            Event::Aborted { name, abort_id } => self.abort_id(name) == Some(abort_id),
+        }
     }
 
     /// Settings as the page sees them: settings, overridden by secrets, plus
@@ -525,7 +546,10 @@ mod tests {
         assert!(!s.ready_to_render);
         assert_eq!(
             r.signal_ready(&s.ready_id),
-            Signal::Accepted(Event::ReadyForRender { name: "app".into() })
+            Signal::Accepted(Event::ReadyForRender {
+                name: "app".into(),
+                ready_id: s.ready_id.clone()
+            })
         );
         assert_eq!(r.signal_ready(&s.ready_id), Signal::Duplicate);
         assert_eq!(r.signal_ready("nope"), Signal::NotFound);
@@ -555,7 +579,10 @@ mod tests {
         assert_eq!(r.signal_abort(&first.abort_id), Signal::NotFound);
         assert_eq!(
             r.signal_abort(&second.abort_id),
-            Signal::Accepted(Event::Aborted { name: "app".into() })
+            Signal::Accepted(Event::Aborted {
+                name: "app".into(),
+                abort_id: second.abort_id.clone()
+            })
         );
         assert_eq!(r.signal_abort(&second.abort_id), Signal::Duplicate);
     }
@@ -578,8 +605,37 @@ mod tests {
         assert_eq!(r.signal_ready(&on_screen.ready_id), Signal::NotFound);
         assert_eq!(
             r.signal_ready(&preloading.ready_id),
-            Signal::Accepted(Event::ReadyForRender { name: "app".into() })
+            Signal::Accepted(Event::ReadyForRender {
+                name: "app".into(),
+                ready_id: preloading.ready_id.clone()
+            })
         );
+    }
+
+    #[test]
+    fn event_from_an_earlier_serve_is_not_current() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let mut rq = req(&f, "app", "index.html", &[]);
+        rq.ready_signal = true;
+        let on_screen = r.serve(rq.clone());
+        let Signal::Accepted(ready) = r.signal_ready(&on_screen.ready_id) else {
+            panic!("ready not accepted");
+        };
+        let Signal::Accepted(abort) = r.signal_abort(&on_screen.abort_id) else {
+            panic!("abort not accepted");
+        };
+        assert!(r.is_current(&ready));
+        assert!(r.is_current(&abort));
+
+        // The host serves the app again before it gets to the events.
+        r.serve(rq);
+        assert!(!r.is_current(&ready));
+        assert!(!r.is_current(&abort));
+
+        r.stop("app");
+        r.stop("app");
+        assert!(!r.is_current(&ready), "a stopped app has no current events");
     }
 
     #[test]

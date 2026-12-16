@@ -113,14 +113,20 @@ async fn serves_files_screenly_js_and_signals() {
     assert_eq!(client.post(&ready).send().await.unwrap().status(), 200);
     assert_eq!(
         events.recv().await,
-        Some(Event::ReadyForRender { name: "app".into() })
+        Some(Event::ReadyForRender {
+            name: "app".into(),
+            ready_id: served.ready_id.clone()
+        })
     );
 
     let abort = format!("{origin}/edge/abort/{}", served.abort_id);
     assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
     assert_eq!(
         events.recv().await,
-        Some(Event::Aborted { name: "app".into() })
+        Some(Event::Aborted {
+            name: "app".into(),
+            abort_id: served.abort_id.clone()
+        })
     );
     assert!(
         events.try_recv().is_err(),
