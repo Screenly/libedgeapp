@@ -237,12 +237,22 @@ impl Registry {
         }
     }
 
+    /// Names of every app being served.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.apps.keys().map(String::as_str)
+    }
+
     pub fn is_served(&self, name: &str) -> bool {
         self.apps.contains_key(name)
     }
 
     pub fn app_id(&self, name: &str) -> Option<&str> {
         self.apps.get(name).map(|e| e.id.as_str())
+    }
+
+    /// `false` while the app still owes its ready signal, or is not served.
+    pub fn ready_to_render(&self, name: &str) -> bool {
+        self.apps.get(name).is_some_and(|e| e.ready_to_render)
     }
 
     pub fn ready_id(&self, name: &str) -> Option<&str> {

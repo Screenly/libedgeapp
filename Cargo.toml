@@ -11,6 +11,9 @@ publish = false
 [lib]
 name = "libedgeapp"
 
+[workspace]
+members = [".", "libedgeapp-cxx"]
+
 [features]
 default = ["server"]
 # Loopback HTTP server (axum/tokio). Off for consumers that only want the

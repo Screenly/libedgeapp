@@ -68,10 +68,37 @@ server.shutdown().await;
 
 See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.
 
+## C++ hosts
+
+`libedgeapp-cxx` exposes `EdgeServer` to C++ through
+[cxx](https://cxx.rs). It runs the server on its own Tokio runtime, so the
+host needs none. Page events are queued rather than called back: watch
+`event_fd()` in your event loop (Qt: `QSocketNotifier`) and call
+`take_events()` when it turns readable, so nothing touches host objects from
+another thread.
+
+The crate is an `rlib`. A host wraps it in its own `staticlib` crate:
+
+```toml
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+libedgeapp-cxx = { git = "https://github.com/Screenly/libedgeapp", tag = "..." }
+```
+
+```rust
+pub use libedgeapp_cxx;
+```
+
+and compiles against the generated header from that build's target
+directory: `<target>/cxxbridge/libedgeapp-cxx/src/lib.rs.h` (with
+`<target>/cxxbridge` on the include path).
+
 ## Development
 
 ```
-cargo test                          # core + HTTP integration tests
+cargo test --workspace              # core, HTTP integration and C++ bridge tests
 cargo test --no-default-features    # sans-IO core only
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
