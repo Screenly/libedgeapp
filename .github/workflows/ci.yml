@@ -40,9 +40,9 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-stable-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-stable-
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace
       - run: cargo test --locked --no-default-features
 
   msrv:
@@ -69,3 +69,8 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-msrv-
       - run: cargo check --locked --lib
       - run: cargo check --locked --lib --no-default-features
+      # libedgeapp-cxx has its own MSRV: cxx needs 1.88.
+      - name: Check libedgeapp-cxx (MSRV 1.88)
+        run: |
+          rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 check --locked --lib -p libedgeapp-cxx
