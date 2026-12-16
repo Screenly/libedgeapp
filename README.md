@@ -74,7 +74,8 @@ See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.
 [cxx](https://cxx.rs). It runs the server on its own Tokio runtime, so the
 host needs none. Page events are queued rather than called back: watch
 `event_fd()` in your event loop (Qt: `QSocketNotifier`) and call
-`take_events()` when it turns readable, so nothing touches host objects from
+`next_event()` until it returns false when it turns readable, so nothing
+touches host objects from
 another thread.
 
 The crate is an `rlib`. A host wraps it in its own `staticlib` crate:
@@ -107,7 +108,8 @@ pub use libedgeapp_cxx;
 
 Calls may come from any thread. `start` and `set_metadata_json` throw
 `rust::Error` on failure. Events from a serve the host has since replaced
-(the page being swapped out) are dropped by `take_events()`; hosts that use
+(the page being swapped out) are skipped by `next_event()`, which checks each
+event as it hands it out; hosts that use
 the Rust API directly get the same with `Registry::is_current`.
 
 ## Development

@@ -10,16 +10,20 @@
 //! Events the page raises (ready, abort) are queued for the host to collect
 //! on its own thread, the way libraries usually join a foreign event loop:
 //! watch [`Server::event_fd`] for readability (Qt: a `QSocketNotifier`), then
-//! call [`Server::take_events`]. Nothing calls back into C++, so the host's
-//! objects are never touched from another thread. Events from a page whose
-//! app has since been served again are dropped, so a page being replaced can
-//! neither mark its replacement ready nor abort it.
+//! call [`Server::next_event`] until it returns false. Nothing calls back into
+//! C++, so the host's objects are never touched from another thread.
+//!
+//! An event from a page whose app has since been served again is skipped, so
+//! a page being replaced can neither mark its replacement ready nor abort it.
+//! Each event is checked as it is handed out, so this holds even when the
+//! host serves the app while handling the event before. A serve on another
+//! thread after an event is handed out cannot be taken into account.
 //!
 //! This crate is an `rlib`. A C++ host wraps it in its own `staticlib` crate
 //! (`pub use libedgeapp_cxx;`) and includes the generated header from that
 //! build's target directory: `<target>/cxxbridge/libedgeapp-cxx/src/lib.rs.h`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
@@ -83,10 +87,11 @@ mod ffi {
         /// Becomes readable when events are waiting. Owned by the server:
         /// stop watching it before the server is destroyed.
         fn event_fd(self: &Server) -> i32;
-        /// Every event raised since the last call, oldest first, minus those
-        /// from a serve that has since been replaced. Can be empty after a
-        /// wake-up.
-        fn take_events(self: &Server) -> Vec<Event>;
+        /// Writes the oldest waiting event to `event` and returns true, or
+        /// returns false when none is left. Events from a serve that has since
+        /// been replaced are skipped. Call until it returns false each time
+        /// `event_fd` turns readable; a wake-up may find none.
+        fn next_event(self: &Server, event: &mut Event) -> bool;
 
         fn serve(self: &Server, request: ServeRequest) -> Served;
         fn stop(self: &Server, name: &str);
@@ -136,6 +141,8 @@ struct Events {
     queue: mpsc::Receiver<libedgeapp::Event>,
     // Read end of a socket pair; the runtime writes a byte per event.
     wake: UnixStream,
+    // Taken off `queue` at the last wake-up, not handed out yet.
+    pending: VecDeque<libedgeapp::Event>,
 }
 
 fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
@@ -161,7 +168,7 @@ fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
                 return;
             }
             // A full buffer means wake-ups are already pending, and one is
-            // enough: the host takes every queued event per wake-up.
+            // enough: the host takes events until none is left per wake-up.
             let _ = (&wake_writer).write(&[1]);
         }
     });
@@ -173,6 +180,7 @@ fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
         events: Mutex::new(Events {
             queue: events,
             wake,
+            pending: VecDeque::new(),
         }),
     }))
 }
@@ -219,28 +227,27 @@ impl Server {
         self.events.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn take_events(&self) -> Vec<Event> {
-        let pending: Vec<_> = {
-            let events = self.lock_events();
-            // Wake-ups first, then events: an event queued in between leaves
-            // its byte behind, so the host is woken again instead of missing
-            // it.
-            let mut buffer = [0u8; 64];
-            while matches!((&events.wake).read(&mut buffer), Ok(read) if read > 0) {}
-            events.queue.try_iter().collect()
-        };
-
-        // The host serves apps on the thread that takes events, so once an
-        // event passes this check no serve can overtake it.
-        let current: Vec<_> = self.server.with_registry(|r| {
-            pending
-                .into_iter()
-                .filter(|event| r.is_current(event))
-                .collect()
-        });
-        current
-            .into_iter()
-            .map(|event| match event {
+    fn next_event(&self, out: &mut Event) -> bool {
+        let mut guard = self.lock_events();
+        let events = &mut *guard;
+        loop {
+            if events.pending.is_empty() {
+                // Wake-ups first, then events: an event queued in between
+                // leaves its byte behind, so the host is woken again instead
+                // of missing it.
+                let mut buffer = [0u8; 64];
+                while matches!((&events.wake).read(&mut buffer), Ok(read) if read > 0) {}
+                events.pending.extend(events.queue.try_iter());
+            }
+            let Some(event) = events.pending.pop_front() else {
+                return false;
+            };
+            // Checked now, not when it was queued, so a serve the host made
+            // while handling the previous event counts.
+            if !self.server.with_registry(|r| r.is_current(&event)) {
+                continue;
+            }
+            *out = match event {
                 libedgeapp::Event::ReadyForRender { name, .. } => Event {
                     kind: EventKind::ReadyForRender,
                     name,
@@ -249,8 +256,9 @@ impl Server {
                     kind: EventKind::Aborted,
                     name,
                 },
-            })
-            .collect()
+            };
+            return true;
+        }
     }
 
     fn serve(&self, request: ServeRequest) -> Served {
@@ -394,6 +402,27 @@ mod tests {
         ready == 1
     }
 
+    fn next(server: &Server) -> Option<Event> {
+        let mut event = Event {
+            kind: EventKind::ReadyForRender,
+            name: String::new(),
+        };
+        server.next_event(&mut event).then_some(event)
+    }
+
+    fn take_all(server: &Server) -> Vec<Event> {
+        std::iter::from_fn(|| next(server)).collect()
+    }
+
+    /// Ready and abort from the served app's page, queued and woken for.
+    fn page_signals_ready_and_abort(server: &Server) {
+        let ready = signal_id(server, "ready");
+        let abort = signal_id(server, "abort");
+        assert!(request(server.port(), "POST", &format!("/edge/ready/{ready}")).contains("200"));
+        assert!(request(server.port(), "POST", &format!("/edge/abort/{abort}")).contains("200"));
+        assert!(readable(server, 5000), "no wake-up on the event fd");
+    }
+
     fn serve(server: &Server, ready_signal: bool) -> Served {
         server.serve(ServeRequest {
             name: "app".into(),
@@ -436,18 +465,14 @@ mod tests {
         assert!(server.event_fd() >= 0);
         assert!(!serve(&server, true).ready_to_render);
         assert!(!readable(&server, 0));
-        assert!(server.take_events().is_empty());
+        assert!(take_all(&server).is_empty());
 
-        let ready = signal_id(&server, "ready");
-        let abort = signal_id(&server, "abort");
-        assert!(request(server.port(), "POST", &format!("/edge/ready/{ready}")).contains("200"));
-        assert!(request(server.port(), "POST", &format!("/edge/abort/{abort}")).contains("200"));
-        assert!(readable(&server, 5000), "no wake-up on the event fd");
+        page_signals_ready_and_abort(&server);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut events = Vec::new();
         while events.len() < 2 {
             assert!(Instant::now() < deadline, "events: {}", events.len());
-            events.extend(server.take_events());
+            events.extend(take_all(&server));
         }
 
         assert!(events[0].kind == EventKind::ReadyForRender && events[0].name == "app");
@@ -461,7 +486,7 @@ mod tests {
             if !readable(&server, 200) {
                 break;
             }
-            assert!(server.take_events().is_empty());
+            assert!(take_all(&server).is_empty());
         }
         assert!(!readable(&server, 0), "taking events drains the fd");
     }
@@ -471,20 +496,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = start(dir.path().to_str().unwrap()).unwrap();
         serve(&server, true);
-        let ready = signal_id(&server, "ready");
-        let abort = signal_id(&server, "abort");
-        assert!(request(server.port(), "POST", &format!("/edge/ready/{ready}")).contains("200"));
-        assert!(request(server.port(), "POST", &format!("/edge/abort/{abort}")).contains("200"));
-        assert!(readable(&server, 5000), "no wake-up on the event fd");
+        page_signals_ready_and_abort(&server);
 
         // The host preloads the app again before it gets to the events.
         assert!(!serve(&server, true).ready_to_render);
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
-            assert!(server.take_events().is_empty(), "stale event delivered");
+            assert!(take_all(&server).is_empty(), "stale event delivered");
             readable(&server, 50);
         }
         assert!(!server.ready_to_render("app"));
+    }
+
+    #[test]
+    fn a_serve_while_handling_an_event_drops_the_events_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        serve(&server, true);
+        page_signals_ready_and_abort(&server);
+
+        // Both are queued before the host handles either.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            if let Some(event) = next(&server) {
+                break event;
+            }
+            assert!(Instant::now() < deadline, "no event");
+            readable(&server, 50);
+        };
+        assert!(first.kind == EventKind::ReadyForRender);
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Handling ready, the host serves the app again (a preload). The
+        // abort behind it came from the page being replaced.
+        serve(&server, true);
+        assert!(next(&server).is_none(), "stale abort delivered");
+    }
+
+    #[test]
+    fn the_runtime_has_timers() {
+        // axum sleeps before retrying a failed accept(); without timers that
+        // sleep panics and takes the server down.
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        server
+            .runtime
+            .as_ref()
+            .unwrap()
+            .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
     }
 
     #[test]

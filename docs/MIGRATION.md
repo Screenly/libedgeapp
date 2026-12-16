@@ -102,7 +102,7 @@ crate in `rust-services` re-exports both furiousfilter and `libedgeapp-cxx`
    auth hooks `set_generated_setting` / `exclude_setting` /
    `set_http_header`, and the free functions `is_local_entrypoint` and
    `assets_exist`. Dropping the server shuts it down. Events are queued: a
-   `QSocketNotifier` on `event_fd()` calls `take_events()` on the GUI thread
+   `QSocketNotifier` on `event_fd()` calls `next_event()` on the GUI thread
    and emits the existing signals, so no callback crosses threads.
 2. Keep `class EdgeServer : QObject` and its `Q_INVOKABLE` surface exactly as
    it is, so `EdgeAppSurfaceQt6.qml`, `ScreenlyWebViewQt6.qml` and
