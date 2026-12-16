@@ -1,13 +1,19 @@
 //! C++ bindings to [`libedgeapp::EdgeServer`], through [`cxx`].
 //!
 //! The server runs on its own Tokio runtime, so the host needs no async
-//! runtime. Every call here is synchronous and short.
+//! runtime. Every call is synchronous and may come from any thread. Most only
+//! take the registry lock; `inject_script` and `assets_exist` read the disk,
+//! and dropping the [`Server`] waits up to [`SHUTDOWN_GRACE`] for responses
+//! still being sent. `start` and `set_metadata_json` report failure by
+//! throwing `rust::Error`.
 //!
 //! Events the page raises (ready, abort) are queued for the host to collect
 //! on its own thread, the way libraries usually join a foreign event loop:
 //! watch [`Server::event_fd`] for readability (Qt: a `QSocketNotifier`), then
 //! call [`Server::take_events`]. Nothing calls back into C++, so the host's
-//! objects are never touched from another thread.
+//! objects are never touched from another thread. Events from a page whose
+//! app has since been served again are dropped, so a page being replaced can
+//! neither mark its replacement ready nor abort it.
 //!
 //! This crate is an `rlib`. A C++ host wraps it in its own `staticlib` crate
 //! (`pub use libedgeapp_cxx;`) and includes the generated header from that
@@ -17,7 +23,8 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::time::Duration;
 
 use libedgeapp::{files, AppRoot, AppSource, EdgeServer, EntrypointKind, Metadata};
 
@@ -76,7 +83,9 @@ mod ffi {
         /// Becomes readable when events are waiting. Owned by the server:
         /// stop watching it before the server is destroyed.
         fn event_fd(self: &Server) -> i32;
-        /// Every event raised since the last call, oldest first.
+        /// Every event raised since the last call, oldest first, minus those
+        /// from a serve that has since been replaced. Can be empty after a
+        /// wake-up.
         fn take_events(self: &Server) -> Vec<Event>;
 
         fn serve(self: &Server, request: ServeRequest) -> Served;
@@ -85,6 +94,7 @@ mod ffi {
         fn app_id(self: &Server, name: &str) -> String;
         /// False while a served app still owes its ready signal.
         fn ready_to_render(self: &Server, name: &str) -> bool;
+        /// Sorted by name.
         fn served_apps(self: &Server) -> Vec<String>;
 
         /// Settings as `screenly.js` exposes them.
@@ -110,21 +120,31 @@ mod ffi {
 
 use ffi::{Event, EventKind, KeyValue, ServeRequest, Served};
 
+/// How long dropping a [`Server`] waits for responses still being sent, such
+/// as a video a paused page stopped reading, before cutting them off.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
 pub struct Server {
     // `None` only while dropping.
     runtime: Option<tokio::runtime::Runtime>,
     server: EdgeServer,
     apps_root: AppRoot,
-    events: mpsc::Receiver<libedgeapp::Event>,
+    events: Mutex<Events>,
+}
+
+struct Events {
+    queue: mpsc::Receiver<libedgeapp::Event>,
     // Read end of a socket pair; the runtime writes a byte per event.
     wake: UnixStream,
 }
 
 fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
+    // Timers too: axum backs off with a sleep when accept() fails (e.g. out
+    // of file descriptors), and without them that sleep kills the server.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("edgeapp")
-        .enable_io()
+        .enable_all()
         .build()?;
     let (server, mut server_events) = runtime.block_on(EdgeServer::start(
         libedgeapp::ServerConfig::default(),
@@ -150,8 +170,10 @@ fn start(apps_path: &str) -> Result<Box<Server>, libedgeapp::Error> {
         runtime: Some(runtime),
         server,
         apps_root: AppRoot::new(apps_path),
-        events,
-        wake,
+        events: Mutex::new(Events {
+            queue: events,
+            wake,
+        }),
     }))
 }
 
@@ -190,23 +212,40 @@ impl Server {
     }
 
     fn event_fd(&self) -> i32 {
-        self.wake.as_raw_fd()
+        self.lock_events().wake.as_raw_fd()
+    }
+
+    fn lock_events(&self) -> std::sync::MutexGuard<'_, Events> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn take_events(&self) -> Vec<Event> {
-        // Wake-ups first, then events: an event queued in between leaves its
-        // byte behind, so the host is woken again instead of missing it.
-        let mut buffer = [0u8; 64];
-        while matches!((&self.wake).read(&mut buffer), Ok(read) if read > 0) {}
+        let pending: Vec<_> = {
+            let events = self.lock_events();
+            // Wake-ups first, then events: an event queued in between leaves
+            // its byte behind, so the host is woken again instead of missing
+            // it.
+            let mut buffer = [0u8; 64];
+            while matches!((&events.wake).read(&mut buffer), Ok(read) if read > 0) {}
+            events.queue.try_iter().collect()
+        };
 
-        self.events
-            .try_iter()
+        // The host serves apps on the thread that takes events, so once an
+        // event passes this check no serve can overtake it.
+        let current: Vec<_> = self.server.with_registry(|r| {
+            pending
+                .into_iter()
+                .filter(|event| r.is_current(event))
+                .collect()
+        });
+        current
+            .into_iter()
             .map(|event| match event {
-                libedgeapp::Event::ReadyForRender { name } => Event {
+                libedgeapp::Event::ReadyForRender { name, .. } => Event {
                     kind: EventKind::ReadyForRender,
                     name,
                 },
-                libedgeapp::Event::Aborted { name } => Event {
+                libedgeapp::Event::Aborted { name, .. } => Event {
                     kind: EventKind::Aborted,
                     name,
                 },
@@ -243,8 +282,11 @@ impl Server {
     }
 
     fn served_apps(&self) -> Vec<String> {
-        self.server
-            .with_registry(|r| r.names().map(str::to_owned).collect())
+        let mut names: Vec<String> = self
+            .server
+            .with_registry(|r| r.names().map(str::to_owned).collect());
+        names.sort();
+        names
     }
 
     fn js_settings(&self, name: &str) -> Vec<KeyValue> {
@@ -295,7 +337,12 @@ impl Drop for Server {
         let Some(runtime) = self.runtime.take() else {
             return;
         };
-        runtime.block_on(self.server.shutdown());
+        // Graceful shutdown waits for every response to finish, and a client
+        // that stopped reading never lets one finish. Dropping the runtime
+        // after the grace period cancels whatever is left.
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, self.server.shutdown()).await;
+        });
     }
 }
 
@@ -407,10 +454,154 @@ mod tests {
         assert!(events[1].kind == EventKind::Aborted && events[1].name == "app");
         assert!(server.ready_to_render("app"));
 
-        // Let the runtime write its last wake-up byte, then drain it.
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(server.take_events().is_empty());
+        // One wake-up byte per event, so at most two more wake-ups, each
+        // with nothing left to take. A take that left the fd readable would
+        // run this out.
+        for _ in 0..3 {
+            if !readable(&server, 200) {
+                break;
+            }
+            assert!(server.take_events().is_empty());
+        }
         assert!(!readable(&server, 0), "taking events drains the fd");
+    }
+
+    #[test]
+    fn events_from_a_replaced_serve_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        serve(&server, true);
+        let ready = signal_id(&server, "ready");
+        let abort = signal_id(&server, "abort");
+        assert!(request(server.port(), "POST", &format!("/edge/ready/{ready}")).contains("200"));
+        assert!(request(server.port(), "POST", &format!("/edge/abort/{abort}")).contains("200"));
+        assert!(readable(&server, 5000), "no wake-up on the event fd");
+
+        // The host preloads the app again before it gets to the events.
+        assert!(!serve(&server, true).ready_to_render);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            assert!(server.take_events().is_empty(), "stale event delivered");
+            readable(&server, 50);
+        }
+        assert!(!server.ready_to_render("app"));
+    }
+
+    #[test]
+    fn apps_that_are_not_served_have_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        server.stop("nope");
+        server.set_secrets("nope", vec![]);
+        server.set_generated_setting("nope", "k", "v");
+        server.exclude_setting("nope", "k");
+        server.set_http_header("nope", "Authorization", "Bearer t");
+
+        assert_eq!(server.app_id("nope"), "");
+        assert!(!server.ready_to_render("nope"));
+        assert!(server.served_apps().is_empty());
+        assert!(server.js_settings("nope").is_empty());
+        assert!(server.merged_settings("nope").is_empty());
+        assert!(server.http_headers("nope").is_empty());
+        assert_eq!(server.inject_script("nope"), "");
+    }
+
+    #[test]
+    fn pass_throughs_reach_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("blob-inject"), "console.log(1)").unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        server.serve(ServeRequest {
+            name: "remote".into(),
+            entrypoint: "https://example.com".into(),
+            ready_signal: false,
+            file_tree: vec![KeyValue {
+                key: "screenly_inject.js".into(),
+                value: "blob-inject".into(),
+            }],
+            settings: vec![KeyValue {
+                key: "screenly_http_bearer_token".into(),
+                value: "t".into(),
+            }],
+            secrets: vec![],
+        });
+        let headers = server.http_headers("remote");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            (headers[0].key.as_str(), headers[0].value.as_str()),
+            ("Authorization", "Bearer t")
+        );
+        assert!(
+            server.js_settings("remote").is_empty(),
+            "the token is hidden from the page"
+        );
+        assert_eq!(server.merged_settings("remote")[0].value, "t");
+        assert_eq!(server.inject_script("remote"), "console.log(1)");
+
+        server.set_generated_setting("remote", "embed_token", "e");
+        assert_eq!(server.js_settings("remote")[0].key, "embed_token");
+
+        assert!(assets_exist(
+            dir.path().to_str().unwrap(),
+            &["blob-inject".into()]
+        ));
+        assert!(!assets_exist(
+            dir.path().to_str().unwrap(),
+            &["../blob-inject".into()]
+        ));
+        assert!(is_local_entrypoint("index.html"));
+        assert!(!is_local_entrypoint("https://example.com"));
+    }
+
+    #[test]
+    fn server_can_be_shared_across_threads() {
+        fn check<T: Send + Sync>() {}
+        check::<Server>();
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_does_not_block_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        // Larger than any socket buffers, so the response stays in flight.
+        std::fs::File::create(dir.path().join("blob-video"))
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        server.serve(ServeRequest {
+            name: "app".into(),
+            entrypoint: "index.html".into(),
+            ready_signal: false,
+            file_tree: vec![KeyValue {
+                key: "video.mp4".into(),
+                value: "blob-video".into(),
+            }],
+            settings: vec![],
+            secrets: vec![],
+        });
+
+        let mut stalled = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        write!(
+            stalled,
+            "GET /edge/{}/video.mp4 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            server.app_id("app")
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Drop on another thread, so a regression fails here instead of
+        // hanging the test run.
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(server);
+            let _ = dropped.send(());
+        });
+        assert!(
+            done.recv_timeout(SHUTDOWN_GRACE + Duration::from_secs(2))
+                .is_ok(),
+            "dropping the server blocked on a stalled client"
+        );
+        drop(stalled);
     }
 
     #[test]

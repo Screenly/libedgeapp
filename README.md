@@ -93,7 +93,22 @@ pub use libedgeapp_cxx;
 
 and compiles against the generated header from that build's target
 directory: `<target>/cxxbridge/libedgeapp-cxx/src/lib.rs.h` (with
-`<target>/cxxbridge` on the include path).
+`<target>/cxxbridge` on the include path, which also holds `rust/cxx.h`).
+
+Link one Rust static library per binary. Each one carries its own copy of
+the Rust standard library, so a second (with LTO, certainly) fails to link
+with duplicate `std` symbols. A host that already links Rust code re-exports
+it from the same wrapper crate:
+
+```rust
+pub use furiousfilter;
+pub use libedgeapp_cxx;
+```
+
+Calls may come from any thread. `start` and `set_metadata_json` throw
+`rust::Error` on failure. Events from a serve the host has since replaced
+(the page being swapped out) are dropped by `take_events()`; hosts that use
+the Rust API directly get the same with `Registry::is_current`.
 
 ## Development
 

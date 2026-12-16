@@ -89,8 +89,11 @@ byte-exact mock data and a Python CORS proxy. All of that goes away.
 
 Octo already links Rust into the viewer: `furiousfilter` is built with
 `ExternalProject_Add` + `cargo build` and linked as a `.a` in
-`viewer/screenly-lib/CMakeLists.txt`. Do the same with a small `staticlib`
-crate in `rust-services` that re-exports `libedgeapp-cxx` from a git tag.
+`viewer/screenly-lib/CMakeLists.txt`. Not a second static library next to
+it: two Rust static libraries in one binary each carry the standard library,
+and with the workspace's LTO they fail to link. Instead, one `staticlib`
+crate in `rust-services` re-exports both furiousfilter and `libedgeapp-cxx`
+(from a git tag), and the viewer links only that.
 
 1. `libedgeapp-cxx` (this repository) wraps `EdgeServer` with a
    `cxx::bridge`: `start`, `port`, `serve`, `stop`, `app_id`,
