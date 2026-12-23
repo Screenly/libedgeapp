@@ -427,6 +427,14 @@ fn signal_url(js: &str, signal: &str) -> String {
     js[start..end].to_owned()
 }
 
+/// The abort id a page reports: the last segment of its abort URL.
+fn aborted(signal_url: &str) -> Option<Event> {
+    Some(Event::Aborted {
+        name: "app".into(),
+        abort_id: signal_url.rsplit('/').next().unwrap().to_owned(),
+    })
+}
+
 async fn load_screenly_js(client: &reqwest::Client, url: &str) -> String {
     let resp = client.get(url).send().await.unwrap();
     assert_eq!(resp.status(), 200);
@@ -452,10 +460,7 @@ async fn abort_reaches_the_host_and_rearm_on_load_reports_it_once_per_load() {
         // A page load fetches screenly.js, then the app calls signalAbort().
         let abort = signal_url(&load_screenly_js(&client, &js_url).await, "abort");
         assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
-        assert_eq!(
-            events.recv().await,
-            Some(Event::Aborted { name: "app".into() })
-        );
+        assert_eq!(events.recv().await, aborted(&abort));
         // A second abort within the same load is not reported again.
         assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
         assert!(events.try_recv().is_err());
@@ -501,10 +506,7 @@ async fn signals_from_a_page_loaded_before_a_reload_are_ignored() {
     // The current page still can.
     let abort = signal_url(&new_page, "abort");
     assert_eq!(client.post(&abort).send().await.unwrap().status(), 200);
-    assert_eq!(
-        events.recv().await,
-        Some(Event::Aborted { name: "app".into() })
-    );
+    assert_eq!(events.recv().await, aborted(&abort));
 }
 
 #[tokio::test]
@@ -534,10 +536,7 @@ async fn rejected_screenly_js_requests_do_not_start_a_new_load() {
     let page = load_screenly_js(&client, &format!("{base}screenly.js?version=1")).await;
     let abort = signal_url(&page, "abort");
     client.post(&abort).send().await.unwrap();
-    assert_eq!(
-        events.recv().await,
-        Some(Event::Aborted { name: "app".into() })
-    );
+    assert_eq!(events.recv().await, aborted(&abort));
 
     // Neither a bad version nor a 404 from missing mock data is a page load:
     // the loaded page's ids stay valid and its abort stays consumed.
@@ -590,22 +589,13 @@ async fn concurrent_loads_of_one_serve_all_get_screenly_js() {
     }
 
     // Exactly one of them is the live load; its abort is reported.
-    let mut accepted = 0;
+    let mut accepted = Vec::new();
     for page in &pages {
-        if client
-            .post(signal_url(page, "abort"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            == 200
-        {
-            accepted += 1;
+        let abort = signal_url(page, "abort");
+        if client.post(&abort).send().await.unwrap().status() == 200 {
+            accepted.push(abort);
         }
     }
-    assert_eq!(accepted, 1);
-    assert_eq!(
-        events.recv().await,
-        Some(Event::Aborted { name: "app".into() })
-    );
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(events.recv().await, aborted(&accepted[0]));
 }
