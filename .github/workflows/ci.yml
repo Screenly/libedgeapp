@@ -55,8 +55,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust (MSRV)
         run: |
-          rustup toolchain install 1.85 --profile minimal
-          rustup default 1.85
+          rustup toolchain install 1.95 --profile minimal
+          rustup default 1.95
           rustc --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -69,8 +69,4 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-msrv-
       - run: cargo check --locked --lib
       - run: cargo check --locked --lib --no-default-features
-      # libedgeapp-cxx has its own MSRV: cxx needs 1.88.
-      - name: Check libedgeapp-cxx (MSRV 1.88)
-        run: |
-          rustup toolchain install 1.88 --profile minimal
-          cargo +1.88 check --locked --lib -p libedgeapp-cxx
+      - run: cargo check --locked --lib -p libedgeapp-cxx
