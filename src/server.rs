@@ -62,6 +62,10 @@ pub struct ServerConfig {
     /// When `false`, `screenly.js` signal functions are no-ops (CLI emulator).
     pub signal_endpoints: bool,
     pub mock_data: Option<MockDataProvider>,
+    /// Dev emulators: every `screenly.js` load re-arms the app's ready and
+    /// abort signals (see [`Registry::rearm`]), so each browser reload can
+    /// report them again. Players leave this off and serve again instead.
+    pub rearm_on_load: bool,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -71,6 +75,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("cors_proxy_url", &self.cors_proxy_url)
             .field("signal_endpoints", &self.signal_endpoints)
             .field("mock_data", &self.mock_data.is_some())
+            .field("rearm_on_load", &self.rearm_on_load)
             .finish()
     }
 }
@@ -82,6 +87,7 @@ impl Default for ServerConfig {
             cors_proxy_url: format!("http://127.0.0.1:{DEFAULT_CORS_PROXY_PORT}"),
             signal_endpoints: true,
             mock_data: None,
+            rearm_on_load: false,
         }
     }
 }
@@ -272,7 +278,33 @@ async fn serve_path(
                 tracing::warn!("Invalid or missing screenly.js version requested");
                 return StatusCode::NOT_FOUND.into_response();
             }
-            let body = tokio::task::spawn_blocking(move || render_screenly_js(&shared, ctx)).await;
+            let body = tokio::task::spawn_blocking(move || {
+                // Missing mock data is a 404, not a page load: resolve it
+                // before touching any signal state.
+                let mock = match &shared.config.mock_data {
+                    Some(provider) => Some(provider(&ctx.name)?),
+                    None => None,
+                };
+                // In emulator mode each served script is a new page load with
+                // its own ready/abort ids, so signals from an earlier load
+                // cannot be counted for this one. `rearm` is keyed on the
+                // serve this request was looked up for (not on its ids, which
+                // a concurrent load may already have rotated), and returns
+                // `None` (404) only if that serve has been stopped or replaced.
+                let ctx = if shared.config.rearm_on_load {
+                    let (ready_id, abort_id) =
+                        shared.registry.lock().rearm(&ctx.name, ctx.serve_seq)?;
+                    ScreenlyJsContext {
+                        ready_id,
+                        abort_id,
+                        ..ctx
+                    }
+                } else {
+                    ctx
+                };
+                Some(render_screenly_js(&shared, ctx, mock))
+            })
+            .await;
             let Ok(Some(body)) = body else {
                 return StatusCode::NOT_FOUND.into_response();
             };
@@ -313,7 +345,7 @@ async fn serve_path(
     }
 }
 
-fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext) -> Option<String> {
+fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext, mock: Option<MockData>) -> String {
     let base = format!("http://{}", shared.addr);
     let signals = shared.config.signal_endpoints;
     let endpoints = ScreenlyJsEndpoints {
@@ -321,16 +353,15 @@ fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext) -> Option<String>
         ready_url: signals.then(|| format!("{base}/edge/ready/{}", ctx.ready_id)),
         abort_url: signals.then(|| format!("{base}/edge/abort/{}", ctx.abort_id)),
     };
-    let (metadata, settings) = match &shared.config.mock_data {
-        Some(provider) => {
-            let mock = provider(&ctx.name)?;
+    let (metadata, settings) = match mock {
+        Some(mock) => {
             let mut settings = mock.settings;
             settings.extend(ctx.settings);
             (mock.metadata.to_json(), settings)
         }
         None => (shared.metadata.read().to_json(), ctx.settings),
     };
-    Some(screenly_js::render(&metadata, &settings, &endpoints))
+    screenly_js::render(&metadata, &settings, &endpoints)
 }
 
 async fn ready(State(shared): State<Arc<Shared>>, Path(ready_id): Path<String>) -> StatusCode {
