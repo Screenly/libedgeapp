@@ -89,16 +89,21 @@ byte-exact mock data and a Python CORS proxy. All of that goes away.
 
 Octo already links Rust into the viewer: `furiousfilter` is built with
 `ExternalProject_Add` + `cargo build` and linked as a `.a` in
-`viewer/screenly-lib/CMakeLists.txt`. Do the same with `libedgeapp-cxx`.
+`viewer/screenly-lib/CMakeLists.txt`. Not a second static library next to
+it: two Rust static libraries in one binary each carry the standard library,
+and with the workspace's LTO they fail to link. Instead, one `staticlib`
+crate in `rust-services` re-exports both furiousfilter and `libedgeapp-cxx`
+(from a git tag), and the viewer links only that.
 
-1. `libedgeapp-cxx` wraps `EdgeServer` with a `cxx::bridge`: `start`,
-   `port`, `serve`, `stop`, `app_id`, `js_settings`, `http_headers`,
-   `inject_script`, `set_metadata`, `set_secrets`, and the auth hooks
-   `set_generated_setting` / `exclude_setting` / `set_http_header`, plus
-   `shutdown`. Events
-   reach C++ through a callback that the Qt side forwards with
-   `QMetaObject::invokeMethod(..., Qt::QueuedConnection)` so the signals
-   still fire on the GUI thread.
+1. `libedgeapp-cxx` (this repository) wraps `EdgeServer` with a
+   `cxx::bridge`: `start`, `port`, `serve`, `stop`, `app_id`,
+   `ready_to_render`, `served_apps`, `js_settings`, `merged_settings`,
+   `http_headers`, `inject_script`, `set_metadata_json`, `set_secrets`, the
+   auth hooks `set_generated_setting` / `exclude_setting` /
+   `set_http_header`, and the free functions `is_local_entrypoint` and
+   `assets_exist`. Dropping the server shuts it down. Events are queued: a
+   `QSocketNotifier` on `event_fd()` calls `next_event()` on the GUI thread
+   and emits the existing signals, so no callback crosses threads.
 2. Keep `class EdgeServer : QObject` and its `Q_INVOKABLE` surface exactly as
    it is, so `EdgeAppSurfaceQt6.qml`, `ScreenlyWebViewQt6.qml` and
    `WebViewSurface.qml` do not change. Its body delegates to the bridge.

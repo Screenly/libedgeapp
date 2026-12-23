@@ -1,0 +1,24 @@
+[package]
+name = "libedgeapp-cxx"
+version = "0.1.0"
+description = "C++ bindings to libedgeapp, through cxx"
+edition = "2021"
+# cxx needs 1.88; the core crate keeps its own, lower MSRV.
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/Screenly/libedgeapp"
+publish = false
+
+[dependencies]
+cxx = "1.0"
+libedgeapp = { path = ".." }
+serde_json = "1.0"
+tokio = { version = "1.32", features = ["rt-multi-thread", "net", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+libc = "0.2"
+tempfile = "3"
+
+[build-dependencies]
+cxx-build = "1.0"

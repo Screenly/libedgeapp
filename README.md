@@ -68,10 +68,53 @@ server.shutdown().await;
 
 See [docs/MIGRATION.md](docs/MIGRATION.md) for the per-consumer plan.
 
+## C++ hosts
+
+`libedgeapp-cxx` exposes `EdgeServer` to C++ through
+[cxx](https://cxx.rs). It runs the server on its own Tokio runtime, so the
+host needs none. Page events are queued rather than called back: watch
+`event_fd()` in your event loop (Qt: `QSocketNotifier`) and, when it turns
+readable, call `next_event()` until it returns false. Nothing touches host
+objects from another thread.
+
+The crate is an `rlib`. A host wraps it in its own `staticlib` crate:
+
+```toml
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+libedgeapp-cxx = { git = "https://github.com/Screenly/libedgeapp", tag = "..." }
+```
+
+```rust
+pub use libedgeapp_cxx;
+```
+
+and compiles against the generated header from that build's target
+directory: `<target>/cxxbridge/libedgeapp-cxx/src/lib.rs.h` (with
+`<target>/cxxbridge` on the include path, which also holds `rust/cxx.h`).
+
+Link one Rust static library per binary. Each one carries its own copy of
+the Rust standard library, so a second (with LTO, certainly) fails to link
+with duplicate `std` symbols. A host that already links Rust code re-exports
+it from the same wrapper crate:
+
+```rust
+pub use furiousfilter;
+pub use libedgeapp_cxx;
+```
+
+Calls may come from any thread. `start` and `set_metadata_json` throw
+`rust::Error` on failure. Events from a serve the host has since replaced
+(the page being swapped out) are skipped by `next_event()`, which checks each
+event as it hands it out; hosts that use
+the Rust API directly get the same with `Registry::is_current`.
+
 ## Development
 
 ```
-cargo test                          # core + HTTP integration tests
+cargo test --workspace              # core, HTTP integration and C++ bridge tests
 cargo test --no-default-features    # sans-IO core only
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
