@@ -3,8 +3,8 @@ name = "libedgeapp-cxx"
 version = "0.1.0"
 description = "C++ bindings to libedgeapp, through cxx"
 edition = "2021"
-# cxx needs 1.88; the core crate keeps its own, lower MSRV.
-rust-version = "1.88"
+# Same as the core crate (parking_lot 0.13 needs 1.95).
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/Screenly/libedgeapp"
 publish = false
