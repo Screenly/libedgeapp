@@ -311,6 +311,82 @@ async fn files_support_range_and_head_with_the_requested_names_type() {
 }
 
 #[tokio::test]
+async fn a_host_chosen_content_type_replaces_the_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("blob"), "export {}").unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let mut req = blob_request(dir.path(), "worker.cjs", "blob", "index.html");
+    if let AppSource::FileTree { tree, .. } = &mut req.source {
+        tree.insert("clip.wav".into(), "blob".into());
+    }
+    let served = server.serve(req);
+    server.with_registry(|r| {
+        r.set_content_types(
+            "app",
+            [("worker.cjs".into(), "text/javascript".into())].into(),
+        )
+    });
+
+    let client = reqwest::Client::new();
+    let get = |name: &str| {
+        client
+            .get(format!("{}{name}", server.base_url(&served.id)))
+            .send()
+    };
+    let chosen = get("worker.cjs").await.unwrap();
+    assert_eq!(chosen.headers()["content-type"], "text/javascript");
+    let guessed = get("clip.wav").await.unwrap();
+    assert_eq!(guessed.headers()["content-type"], "audio/wav");
+}
+
+#[tokio::test]
+async fn metadata_set_as_json_reaches_screenly_js_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _events) = EdgeServer::start(ServerConfig::default(), Metadata::default())
+        .await
+        .unwrap();
+    let served = server.serve(blob_request(dir.path(), "index.html", "blob", "index.html"));
+    // `location` null and numeric coordinates do not fit `Metadata`; nothing
+    // may be added (`hardware`, `screenly_version`) or dropped.
+    let metadata = serde_json::json!({
+        "coordinates": [40.73, -73.94],
+        "hostname": "player-1",
+        "location": null,
+        "screen_name": "Lobby",
+        "tags": ["a"],
+        "custom": {"nested": true}
+    });
+    server.set_metadata_json(metadata.clone());
+
+    let js = reqwest::get(format!(
+        "{}screenly.js?version=1",
+        server.base_url(&served.id)
+    ))
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    let start = js.find("metadata: ").unwrap() + "metadata: ".len();
+    let end = js.find(",\nsettings: ").unwrap();
+    let rendered: serde_json::Value = serde_json::from_str(&js[start..end]).unwrap();
+    assert_eq!(rendered, metadata);
+
+    // The headers still come from what parses; with numeric coordinates
+    // nothing does.
+    assert!(server
+        .http_headers("app")
+        .iter()
+        .all(|(k, _)| !k.starts_with("X-Screenly")));
+    server.set_metadata_json(serde_json::json!({"hostname": "player-2"}));
+    assert!(server
+        .http_headers("app")
+        .contains(&("X-Screenly-hostname".into(), "player-2".into())));
+}
+
+#[tokio::test]
 async fn shutdown_stops_the_server_and_dropping_handles_does_not() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("blob"), "x").unwrap();
