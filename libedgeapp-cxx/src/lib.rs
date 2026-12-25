@@ -45,6 +45,9 @@ mod ffi {
         ready_signal: bool,
         /// Request name → file name under the apps directory.
         file_tree: Vec<KeyValue>,
+        /// Request name → `Content-Type`. Names left out get a type guessed
+        /// from their extension.
+        content_types: Vec<KeyValue>,
         settings: Vec<KeyValue>,
         secrets: Vec<KeyValue>,
     }
@@ -114,7 +117,8 @@ mod ffi {
         /// Contents of the app's `screenly_inject.js`; empty when absent.
         fn inject_script(self: &Server, name: &str) -> String;
 
-        /// `screenly.metadata`, as a JSON object.
+        /// `screenly.metadata`: this JSON object, exactly as given. Throws if
+        /// it is not a JSON object.
         fn set_metadata_json(self: &Server, json: &str) -> Result<()>;
         fn set_secrets(self: &Server, name: &str, secrets: Vec<KeyValue>);
 
@@ -274,13 +278,21 @@ impl Server {
     }
 
     fn serve(&self, request: ServeRequest) -> Served {
-        let served = self.server.serve(libedgeapp::ServeRequest {
-            name: request.name,
-            entrypoint: request.entrypoint,
-            ready_signal: request.ready_signal,
-            source: AppSource::file_tree(self.apps_root.path(), to_map(request.file_tree)),
-            settings: to_map(request.settings),
-            secrets: to_map(request.secrets),
+        let name = request.name.clone();
+        let content_types = to_map(request.content_types);
+        let source = AppSource::file_tree(self.apps_root.path(), to_map(request.file_tree));
+        // Under one lock, so no request sees the app without its types.
+        let served = self.server.with_registry(|r| {
+            let served = r.serve(libedgeapp::ServeRequest {
+                name: request.name,
+                entrypoint: request.entrypoint,
+                ready_signal: request.ready_signal,
+                source,
+                settings: to_map(request.settings),
+                secrets: to_map(request.secrets),
+            });
+            r.set_content_types(&name, content_types);
+            served
         });
         Served {
             id: served.id,
@@ -328,7 +340,8 @@ impl Server {
     }
 
     fn set_metadata_json(&self, json: &str) -> Result<(), serde_json::Error> {
-        self.server.set_metadata(serde_json::from_str(json)?);
+        let object: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+        self.server.set_metadata_json(object.into());
         Ok(())
     }
 
@@ -461,6 +474,7 @@ mod tests {
             entrypoint: "index.html".into(),
             ready_signal,
             file_tree: vec![],
+            content_types: vec![],
             settings: vec![KeyValue {
                 key: "k".into(),
                 value: "v".into(),
@@ -621,6 +635,7 @@ mod tests {
                 key: "screenly_inject.js".into(),
                 value: "blob-inject".into(),
             }],
+            content_types: vec![],
             settings: vec![KeyValue {
                 key: "screenly_http_bearer_token".into(),
                 value: "t".into(),
@@ -656,6 +671,50 @@ mod tests {
     }
 
     #[test]
+    fn content_types_and_metadata_come_from_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("blob"), "x").unwrap();
+        let server = start(dir.path().to_str().unwrap()).unwrap();
+        let metadata = r#"{"coordinates":[1.5,2],"location":null,"tags":["t"]}"#;
+        server.set_metadata_json(metadata).unwrap();
+        server.serve(ServeRequest {
+            name: "app".into(),
+            entrypoint: "index.html".into(),
+            ready_signal: false,
+            file_tree: vec![KeyValue {
+                key: "worker.cjs".into(),
+                value: "blob".into(),
+            }],
+            content_types: vec![KeyValue {
+                key: "worker.cjs".into(),
+                value: "text/javascript".into(),
+            }],
+            settings: vec![],
+            secrets: vec![],
+        });
+        let id = server.app_id("app");
+
+        let file = request(server.port(), "GET", &format!("/edge/{id}/worker.cjs"));
+        assert!(
+            file.to_ascii_lowercase()
+                .contains("content-type: text/javascript"),
+            "{file}"
+        );
+        let js = request(
+            server.port(),
+            "GET",
+            &format!("/edge/{id}/screenly.js?version=1"),
+        );
+        let start = js.find("metadata: ").unwrap() + "metadata: ".len();
+        let end = js.find(",\nsettings: ").unwrap();
+        let rendered: serde_json::Value = serde_json::from_str(&js[start..end]).unwrap();
+        assert_eq!(
+            rendered,
+            serde_json::from_str::<serde_json::Value>(metadata).unwrap()
+        );
+    }
+
+    #[test]
     fn server_can_be_shared_across_threads() {
         fn check<T: Send + Sync>() {}
         check::<Server>();
@@ -678,6 +737,7 @@ mod tests {
                 key: "video.mp4".into(),
                 value: "blob-video".into(),
             }],
+            content_types: vec![],
             settings: vec![],
             secrets: vec![],
         });

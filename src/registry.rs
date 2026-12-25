@@ -146,6 +146,9 @@ struct Entry {
     host_excluded: BTreeSet<String>,
     /// Host auth flows: headers (e.g. an OAuth bearer token), one per name.
     host_headers: Vec<(String, String)>,
+    /// Host-chosen `Content-Type` per request name; see
+    /// [`Registry::set_content_types`].
+    content_types: BTreeMap<String, String>,
     /// Whether this serve waits for the ready signal (manifest or legacy
     /// setting); what [`Registry::rearm`] restores.
     waits_for_ready: bool,
@@ -205,6 +208,7 @@ impl Registry {
                     host_generated: BTreeMap::new(),
                     host_excluded: BTreeSet::new(),
                     host_headers: Vec::new(),
+                    content_types: BTreeMap::new(),
                     waits_for_ready: !ready_to_render,
                     serve_seq: 0,
                     ready_to_render,
@@ -310,9 +314,14 @@ impl Registry {
                 serve_seq: entry.serve_seq,
             });
         }
-        match self.apps[name].source.lookup(path) {
+        let entry = &self.apps[name];
+        match entry.source.lookup(path) {
             Some(file) => Lookup::File {
-                content_type: content_type(path),
+                content_type: entry
+                    .content_types
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| content_type(path)),
                 path: file,
             },
             None => Lookup::NotFound,
@@ -459,6 +468,17 @@ impl Registry {
         }
     }
 
+    /// Host hook: the `Content-Type` to send for each request name, in place
+    /// of the guess from its extension. A host whose earlier server used its
+    /// platform's MIME database (Qt's, in Octo) keeps sending what it always
+    /// did. Replaces the previous map; names it leaves out are guessed.
+    /// Survives re-serves, so set it after each serve.
+    pub fn set_content_types(&mut self, name: &str, content_types: BTreeMap<String, String>) {
+        if let Some(e) = self.apps.get_mut(name) {
+            e.content_types = content_types;
+        }
+    }
+
     pub fn set_secrets(&mut self, name: &str, secrets: BTreeMap<String, String>) {
         if let Some(e) = self.apps.get_mut(name) {
             e.secrets = secrets;
@@ -556,6 +576,28 @@ mod tests {
                 .collect(),
             secrets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn host_content_types_replace_the_guess_and_survive_a_re_serve() {
+        let f = fixture();
+        let mut r = Registry::new();
+        let s = r.serve(req(&f, "app", "index.html", &[]));
+        r.set_content_types(
+            "app",
+            [("index.html".into(), "text/x-custom".into())].into(),
+        );
+        let content_type_of = |r: &Registry, name: &str| match r.lookup(&s.id, name) {
+            Lookup::File { content_type, .. } => content_type,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(content_type_of(&r, "index.html"), "text/x-custom");
+        assert_eq!(content_type_of(&r, INJECT_SCRIPT), "text/javascript");
+        r.serve(req(&f, "app", "index.html", &[]));
+        assert_eq!(content_type_of(&r, "index.html"), "text/x-custom");
+        r.set_content_types("app", BTreeMap::new());
+        assert_eq!(content_type_of(&r, "index.html"), "text/html");
+        r.set_content_types("unknown", BTreeMap::new());
     }
 
     #[test]

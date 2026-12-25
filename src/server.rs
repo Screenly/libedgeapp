@@ -96,10 +96,27 @@ impl Default for ServerConfig {
 // every later request into a panic and take the player's app server down.
 struct Shared {
     registry: Mutex<Registry>,
-    metadata: RwLock<Metadata>,
+    metadata: RwLock<DeviceMetadata>,
     config: ServerConfig,
     addr: SocketAddr,
     events: mpsc::UnboundedSender<Event>,
+}
+
+/// The device metadata, typed for the `X-Screenly-*` headers, and the JSON
+/// `screenly.metadata` shows. Set from a [`Metadata`] the JSON is its
+/// serialisation; set from JSON it is that JSON, untouched.
+struct DeviceMetadata {
+    typed: Metadata,
+    json: serde_json::Value,
+}
+
+impl From<Metadata> for DeviceMetadata {
+    fn from(typed: Metadata) -> Self {
+        Self {
+            json: typed.to_json(),
+            typed,
+        }
+    }
 }
 
 /// Handle to a running server. Cheap to clone; every clone drives the same
@@ -127,7 +144,7 @@ impl EdgeServer {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             registry: Mutex::new(Registry::new()),
-            metadata: RwLock::new(metadata),
+            metadata: RwLock::new(metadata.into()),
             config,
             addr,
             events: tx,
@@ -208,7 +225,16 @@ impl EdgeServer {
     }
 
     pub fn set_metadata(&self, metadata: Metadata) {
-        *self.shared.metadata.write() = metadata;
+        *self.shared.metadata.write() = metadata.into();
+    }
+
+    /// Sets `screenly.metadata` to exactly `json`: no fields added, none
+    /// dropped, no types changed. For a host that already holds the metadata
+    /// as JSON and whose apps saw it as-is. The `X-Screenly-*` headers come
+    /// from the fields that parse as [`Metadata`]; none if they don't.
+    pub fn set_metadata_json(&self, json: serde_json::Value) {
+        let typed = serde_json::from_value(json.clone()).unwrap_or_default();
+        *self.shared.metadata.write() = DeviceMetadata { typed, json };
     }
 
     /// Every header the webview must attach to a remote entrypoint's
@@ -223,7 +249,7 @@ impl EdgeServer {
             }
             registry.http_headers(name)
         };
-        let mut headers = self.shared.metadata.read().http_headers();
+        let mut headers = self.shared.metadata.read().typed.http_headers();
         headers.extend(app);
         headers
     }
@@ -359,7 +385,7 @@ fn render_screenly_js(shared: &Shared, ctx: ScreenlyJsContext, mock: Option<Mock
             settings.extend(ctx.settings);
             (mock.metadata.to_json(), settings)
         }
-        None => (shared.metadata.read().to_json(), ctx.settings),
+        None => (shared.metadata.read().json.clone(), ctx.settings),
     };
     screenly_js::render(&metadata, &settings, &endpoints)
 }
